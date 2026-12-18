@@ -39,6 +39,7 @@ class PreparedAttachment:
     spoiler: bool
     url: str
     data: bytes | None
+    description: str | None = None
 
 
 class ListenerCog(commands.Cog):
@@ -63,6 +64,7 @@ class ListenerCog(commands.Cog):
         self._room_dispatch_jobs: dict[tuple[int, int, int], asyncio.Task] = {}
         self._room_dispatch_inputs = TTLCache(512, 60)
         self._room_translation_cache = TTLCache(1024, 180)
+        self._room_media_fallbacks = TTLCache(1024, 180)
         self._room_delivery_locks: WeakValueDictionary[tuple[int, int, int, int], asyncio.Lock] = WeakValueDictionary()
 
     def _room_group_lock(self, key: tuple[int, int, int]) -> asyncio.Lock:
@@ -448,9 +450,10 @@ class ListenerCog(commands.Cog):
 
         # Prefer attachment bytes only when they are already available. Otherwise
         # use Discord CDN links in the first copy and let conversation text flow.
-        if media_task.done():
+        if message.attachments or media_task.done():
             try:
-                prepared_attachments = media_task.result()
+                # Reads already have a bounded timeout and run concurrently with translation.
+                prepared_attachments = await media_task
             except Exception:
                 prepared_attachments = self._attachment_link_fallbacks(message)
         else:
@@ -533,6 +536,7 @@ class ListenerCog(commands.Cog):
                 spoiler=attachment.is_spoiler(),
                 url=attachment.url,
                 data=None,
+                description=getattr(attachment, "description", None),
             )
             for attachment in message.attachments
         )
@@ -665,10 +669,14 @@ class ListenerCog(commands.Cog):
                 message, destination_member.channel_id, destination_member.room_id, destination_member.language,
             )
 
-            fallback_lines = [
-                attachment_fallback(item.filename, item.url, spoiler=item.spoiler)
-                for item in prepared_attachments if item.data is None
-            ]
+            fallback_lines = []
+            if prepared_attachments:
+                actual = self._room_media_fallbacks.get(
+                    (version_key, version, destination_member.channel_id),
+                )
+                if actual is None:
+                    continue  # Never risk removing an already delivered file URL.
+                fallback_lines = list(actual)
             if message.stickers:
                 for sticker in message.stickers:
                     url = getattr(sticker, "url", None)
@@ -849,6 +857,7 @@ class ListenerCog(commands.Cog):
                 spoiler=attachment.is_spoiler(),
                 url=attachment.url,
                 data=data,
+                description=getattr(attachment, "description", None),
             )
 
         if not message.attachments:
@@ -872,6 +881,7 @@ class ListenerCog(commands.Cog):
                     io.BytesIO(item.data),
                     filename=item.filename,
                     spoiler=item.spoiler,
+                    description=item.description,
                 )
             )
         return files, fallback_lines
@@ -933,6 +943,15 @@ class ListenerCog(commands.Cog):
         username = (getattr(message.author, "display_name", None) or message.author.name or "Discord user")[:80]
         avatar = getattr(getattr(message.author, "display_avatar", None), "url", None)
 
+        media_key = (key, version, destination_member.channel_id)
+        flags = getattr(message, "flags", None)
+        send_flags = {
+            "silent": bool(getattr(flags, "suppress_notifications", False)),
+            "suppress_embeds": bool(getattr(flags, "suppress_embeds", False)) or any(
+                item.spoiler and (force_attachment_links or item.data is None)
+                for item in prepared_attachments
+            ),
+        }
         if replace_existing:
             try:
                 existing_ids = await self._edit_existing_room_copy(
@@ -940,6 +959,7 @@ class ListenerCog(commands.Cog):
                     username=username, avatar=avatar, version=version,
                     room_id=room_id, language=destination_member.language,
                     prepared_attachments=prepared_attachments, force_attachment_links=force_attachment_links,
+                    send_flags=send_flags,
                 )
             except discord.NotFound:
                 raise
@@ -954,6 +974,8 @@ class ListenerCog(commands.Cog):
                     force_attachment_links=True, version=version, replace_existing=True,
                 )
             if existing_ids is not None:
+                if existing_ids:
+                    self._room_media_fallbacks.set(media_key, tuple(fallback_attachment_lines))
                 await self._after_room_copy_delivery(
                     message, destination_member.channel_id, existing_ids, reply_preview,
                     translated=translated, version=version,
@@ -970,6 +992,7 @@ class ListenerCog(commands.Cog):
                     "avatar_url": str(avatar) if avatar else None,
                     "allowed_mentions": discord.AllowedMentions.none(),
                     "wait": True,
+                    **send_flags,
                 }
                 if index == 0:
                     if files:
@@ -1021,6 +1044,8 @@ class ListenerCog(commands.Cog):
                     await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
                 raise
             if files and not force_attachment_links and getattr(exc, "status", None) in (400, 413):
+                for item in files:
+                    item.close()
                 log.warning(
                     "Attachment upload failed for room message %s -> %s; retrying with attachment links: %s",
                     message.id, destination_member.channel_id, exc,
@@ -1032,6 +1057,9 @@ class ListenerCog(commands.Cog):
                     before_send=before_send, on_rejected=on_rejected, on_accepted=on_accepted,
                 )
             raise
+
+        if sent_ids and len(sent_ids) == len(chunks):
+            self._room_media_fallbacks.set(media_key, tuple(fallback_attachment_lines))
 
         if on_accepted is not None:
             # Every returned ID is already durable. Keep it visible to deletion
@@ -1102,6 +1130,7 @@ class ListenerCog(commands.Cog):
         version: int | None, room_id: int, language: str,
         prepared_attachments: tuple[PreparedAttachment, ...] = (),
         force_attachment_links: bool = False,
+        send_flags: dict | None = None,
     ) -> list[int] | None:
         """Reuse existing IDs, or recover a copy whose historical webhook disappeared."""
         missing_id = None
@@ -1180,7 +1209,7 @@ class ListenerCog(commands.Cog):
                                 content=piece or None, username=username,
                                 avatar_url=str(avatar) if avatar else None, wait=True,
                                 allowed_mentions=discord.AllowedMentions.none(),
-                                files=kwargs.get("attachments", []),
+                                files=kwargs.get("attachments", []), **(send_flags or {}),
                             )
                             if replacement is None:
                                 raise RuntimeError("Discord did not return a replacement message ID.")
@@ -1188,6 +1217,7 @@ class ListenerCog(commands.Cog):
                     else:
                         sent = await webhook.send(
                             **kwargs, username=username, avatar_url=str(avatar) if avatar else None, wait=True,
+                            **(send_flags or {}),
                         )
                         if sent is None:
                             return []

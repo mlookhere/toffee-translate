@@ -12,7 +12,7 @@ class DiscordApiContractTests(unittest.TestCase):
 
     def test_webhook_native_delivery_parameters(self):
         params = inspect.signature(discord.Webhook.send).parameters
-        self.assertTrue({"content", "username", "avatar_url", "files", "wait", "allowed_mentions"} <= params.keys())
+        self.assertTrue({"content", "username", "avatar_url", "files", "wait", "allowed_mentions", "silent", "suppress_embeds"} <= params.keys())
 
     def test_webhook_edit_preserves_media_and_identity(self):
         params = inspect.signature(discord.Webhook.edit_message).parameters
@@ -21,9 +21,10 @@ class DiscordApiContractTests(unittest.TestCase):
 
     def test_file_upload_supports_spoilers(self):
         with io.BytesIO(b"example") as stream:
-            file = discord.File(stream, filename="image.png", spoiler=True)
+            file = discord.File(stream, filename="image.png", spoiler=True, description="A sunset")
             try:
                 self.assertTrue(file.spoiler)
+                self.assertEqual(file.description, "A sunset")
                 self.assertEqual(file.filename, "SPOILER_image.png")
             finally:
                 file.close()

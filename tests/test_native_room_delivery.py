@@ -25,13 +25,15 @@ class PreparedAttachment:
     spoiler: bool
     url: str
     data: bytes | None
+    description: str | None = None
 
 
 class FakeFile:
-    def __init__(self, stream, *, filename, spoiler):
+    def __init__(self, stream, *, filename, spoiler, description=None):
         self.stream = stream
         self.filename = filename
         self.spoiler = spoiler
+        self.description = description
 
     def close(self):
         self.stream.close()
@@ -150,6 +152,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_recovery_lock = asyncio.Lock()
         self.cog._room_delivery_locks = WeakValueDictionary()
         self.cog._room_translation_cache = TTLCache(100, 180)
+        self.cog._room_media_fallbacks = TTLCache(100, 180)
         self.cog._room_dispatch_inputs = TTLCache(100, 60)
         self.cog._room_dispatch_jobs = {}
         self.cog._room_dispatch_wake = asyncio.Event()
@@ -1255,3 +1258,57 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(preview.url)
         self.assertEqual(preview.excerpt, "…")
         self.store.get_bridge_message_links_for_destination.assert_not_awaited()
+
+    async def test_native_attachment_keeps_alt_text_and_spoiler(self):
+        self.message.flags = SimpleNamespace(suppress_notifications=True, suppress_embeds=True)
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Photo", translated=False,
+            prepared_attachments=(PreparedAttachment("photo.png", True, "https://cdn.example/photo.png", b"image", "A sunset"),),
+        )
+        kwargs = self.webhook.send.await_args.kwargs
+        self.assertTrue(kwargs["silent"])
+        self.assertTrue(kwargs["suppress_embeds"])
+        self.assertTrue(kwargs["files"][0].spoiler)
+        self.assertEqual(kwargs["files"][0].description, "A sunset")
+        kwargs["files"][0].close()
+
+    async def test_spoiler_fallback_remains_hidden_and_does_not_unfurl(self):
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="", translated=False,
+            prepared_attachments=(PreparedAttachment("private.png", True, "https://cdn.example/private.png", None),),
+        )
+        kwargs = self.webhook.send.await_args.kwargs
+        self.assertTrue(kwargs["suppress_embeds"])
+        self.assertEqual(kwargs["content"], "||📎 [private.png](<https://cdn.example/private.png>)||")
+
+    async def test_refinement_keeps_actual_fallback_after_upload_rejection(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        item = PreparedAttachment("photo.png", False, "https://cdn.example/photo.png", b"image")
+        rejection = RuntimeError("upload rejected")
+        rejection.status = 413
+        self.webhook.send.side_effect = [rejection, SimpleNamespace(id=501)]
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="First", translated=False,
+            prepared_attachments=(item,), version=1,
+        )
+        result = SimpleNamespace(translated="Improved", engine="gemini", source="en", target="ko")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(item,), version_key=key, version=1,
+            metric="room_final_quality", pipeline_started=0,
+        )
+        self.assertEqual(self.webhook.edit_message.await_args.kwargs["content"], "Improved\nhttps://cdn.example/photo.png")
+        self.assertNotIn("attachments", self.webhook.edit_message.await_args.kwargs)
+
+    async def test_refinement_without_media_receipt_preserves_existing_message(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        item = PreparedAttachment("photo.png", False, "https://cdn.example/photo.png", b"image")
+        result = SimpleNamespace(translated="Improved", engine="gemini", source="en", target="ko")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(item,), version_key=key, version=1,
+            metric="room_final_quality", pipeline_started=0,
+        )
+        self.webhook.edit_message.assert_not_awaited()

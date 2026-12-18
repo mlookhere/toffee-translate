@@ -61,6 +61,8 @@ def attachment_fallback(filename: str, url: str, *, spoiler: bool = False) -> st
     if _MEDIA_FILE.search(filename) and not spoiler:
         return url
     name = _MARKDOWN_SPECIAL.sub(r"\\\1", filename.replace("\n", " "))
+    if spoiler:
+        return f"||📎 [{name}](<{url}>)||"
     return f"📎 [{name}]({url})"
 
 

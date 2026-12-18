@@ -75,7 +75,7 @@ class RoomPresentationTests(unittest.TestCase):
         self.assertEqual(attachment_fallback("photo.PNG", "https://cdn.example/photo.png"), "https://cdn.example/photo.png")
         self.assertEqual(attachment_fallback("clip.mp4", "https://cdn.example/clip.mp4"), "https://cdn.example/clip.mp4")
         self.assertEqual(attachment_fallback("private.png", "https://cdn.example/private.png", spoiler=True),
-                         "📎 [private.png](https://cdn.example/private.png)")
+                         "||📎 [private.png](<https://cdn.example/private.png>)||")
         self.assertEqual(attachment_fallback("document.pdf", "https://cdn.example/doc.pdf"),
                          "📎 [document.pdf](https://cdn.example/doc.pdf)")
 
