@@ -208,6 +208,13 @@ class LocalStore:
                     UNIQUE(guild_id, translated_message_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS pending_room_edits (
+                    guild_id INTEGER NOT NULL,
+                    origin_channel_id INTEGER NOT NULL,
+                    origin_message_id INTEGER NOT NULL,
+                    PRIMARY KEY (guild_id, origin_channel_id, origin_message_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS pending_room_deletions (
                     guild_id INTEGER NOT NULL,
                     origin_channel_id INTEGER NOT NULL,
@@ -725,6 +732,44 @@ class LocalStore:
                 (guild_id, origin_channel_id, origin_message_id),
             )
 
+    def mark_pending_room_edit_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
+        key = (guild_id, origin_channel_id, origin_message_id)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO pending_room_edits
+                SELECT ?,?,? WHERE NOT EXISTS (
+                    SELECT 1 FROM pending_room_deletions
+                    WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?
+                )
+                """,
+                (*key, *key),
+            )
+            return conn.execute(
+                "SELECT 1 FROM pending_room_edits WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                key,
+            ).fetchone() is not None
+
+    def has_pending_room_edit_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM pending_room_edits WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                (guild_id, origin_channel_id, origin_message_id),
+            ).fetchone() is not None
+
+    def list_pending_room_edits_sync(self) -> list[tuple[int, int, int]]:
+        with self._connect() as conn:
+            return [tuple(row) for row in conn.execute(
+                "SELECT * FROM pending_room_edits ORDER BY origin_message_id"
+            ).fetchall()]
+
+    def finish_pending_room_edit_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM pending_room_edits WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                (guild_id, origin_channel_id, origin_message_id),
+            )
+
     def mark_pending_room_deletion_sync(
         self, guild_id: int, origin_channel_id: int, origin_message_id: int, delete_origin: bool
     ) -> None:
@@ -736,6 +781,10 @@ class LocalStore:
                 DO UPDATE SET delete_origin=MAX(delete_origin, excluded.delete_origin)
                 """,
                 (guild_id, origin_channel_id, origin_message_id, int(delete_origin)),
+            )
+            conn.execute(
+                "DELETE FROM pending_room_edits WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                (guild_id, origin_channel_id, origin_message_id),
             )
 
     def has_pending_room_deletion_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
@@ -1048,6 +1097,18 @@ class StateStore:
         await asyncio.to_thread(
             self.local.delete_bridge_message_links_sync, guild_id, origin_channel_id, origin_message_id
         )
+
+    async def mark_pending_room_edit(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
+        return await asyncio.to_thread(self.local.mark_pending_room_edit_sync, guild_id, origin_channel_id, origin_message_id)
+
+    async def has_pending_room_edit(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
+        return await asyncio.to_thread(self.local.has_pending_room_edit_sync, guild_id, origin_channel_id, origin_message_id)
+
+    async def list_pending_room_edits(self) -> list[tuple[int, int, int]]:
+        return await asyncio.to_thread(self.local.list_pending_room_edits_sync)
+
+    async def finish_pending_room_edit(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> None:
+        await asyncio.to_thread(self.local.finish_pending_room_edit_sync, guild_id, origin_channel_id, origin_message_id)
 
     async def mark_pending_room_deletion(
         self, guild_id: int, origin_channel_id: int, origin_message_id: int, delete_origin: bool

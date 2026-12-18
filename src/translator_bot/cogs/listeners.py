@@ -172,7 +172,7 @@ class ListenerCog(commands.Cog):
         context: tuple[str, ...] = (),
         version: int | None = None,
         replace_existing: bool = False,
-    ) -> None:
+    ) -> bool | None:
         """Broadcast one human message with a hard first-visible experience.
 
         The cloud/local fast race and contextual quality provider start together.
@@ -338,7 +338,7 @@ class ListenerCog(commands.Cog):
                 )
             )
 
-        await asyncio.gather(*jobs)
+        delivered = await asyncio.gather(*jobs)
         first_visible_ms = (time.perf_counter() - pipeline_started) * 1000.0
         self.bot.engine.record_performance("room_first_visible", first_visible_ms)
 
@@ -356,6 +356,8 @@ class ListenerCog(commands.Cog):
                     pipeline_started=pipeline_started,
                 )
             )
+
+        return all(delivered) and self._room_delivery_current(version_key, version)
 
     @staticmethod
     def _consume_background_task(task: asyncio.Task) -> None:
@@ -530,11 +532,11 @@ class ListenerCog(commands.Cog):
         room: TranslationRoom,
         destination_member: TranslationRoomChannel,
         **kwargs,
-    ) -> None:
+    ) -> bool:
         if not self.bot.guild_access_allowed(message.guild.id):
-            return
+            return False
         try:
-            await self._send_pretranslated_room_copy(message, room, destination_member, **kwargs)
+            return bool(await self._send_pretranslated_room_copy(message, room, destination_member, **kwargs))
         except TranslationError as exc:
             await self.bot.store.record_usage(message.guild.id, len(message.content or ""), error=True)
             log.warning(
@@ -559,6 +561,8 @@ class ListenerCog(commands.Cog):
                 "Unexpected translation-room error for message %s -> channel %s",
                 message.id, destination_member.channel_id,
             )
+
+        return False
 
     async def _resolve_room_source_language(
         self,
@@ -686,18 +690,18 @@ class ListenerCog(commands.Cog):
         force_attachment_links: bool = False,
         version: int | None = None,
         replace_existing: bool = False,
-    ) -> None:
+    ) -> bool:
         if destination_member.channel_id == message.channel.id:
-            return
+            return False
         key = (message.guild.id, message.channel.id, message.id)
         if not self._room_delivery_current(key, version):
-            return
+            return False
         destination = self.bot.get_channel(destination_member.channel_id)
         if destination is None:
             destination = await self.bot.fetch_channel(destination_member.channel_id)
         if not hasattr(destination, "create_webhook"):
             log.warning("Translation-room destination %s cannot host a webhook", destination_member.channel_id)
-            return
+            return False
 
         reply_preview = await self._room_reply_preview(message, destination_member.channel_id)
         body = rendered
@@ -735,18 +739,17 @@ class ListenerCog(commands.Cog):
                     raise
                 for item in files:
                     item.close()
-                await self._send_pretranslated_room_copy(
+                return await self._send_pretranslated_room_copy(
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=retry_stale_webhook,
                     force_attachment_links=True, version=version, replace_existing=True,
                 )
-                return
             if existing_ids is not None:
                 await self._after_room_copy_delivery(
                     message, destination_member.channel_id, existing_ids, reply_preview,
                     translated=translated, version=version,
                 )
-                return
+                return bool(existing_ids) and self._room_delivery_current(key, version)
 
         sent_ids: list[int] = []
         try:
@@ -771,13 +774,12 @@ class ListenerCog(commands.Cog):
                 await self._delete_room_webhook_messages(webhook, key[0], destination_member.channel_id, sent_ids)
             if retry_stale_webhook and self._room_delivery_current(key, version):
                 await self.bot.bridge_webhooks.invalidate(message.guild.id, destination_member.channel_id)
-                await self._send_pretranslated_room_copy(
+                return await self._send_pretranslated_room_copy(
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=False,
                     force_attachment_links=force_attachment_links, version=version,
                     replace_existing=replace_existing,
                 )
-                return
             raise
         except discord.HTTPException as exc:
             if sent_ids:
@@ -787,12 +789,11 @@ class ListenerCog(commands.Cog):
                     "Attachment upload failed for room message %s -> %s; retrying with attachment links: %s",
                     message.id, destination_member.channel_id, exc,
                 )
-                await self._send_pretranslated_room_copy(
+                return await self._send_pretranslated_room_copy(
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=retry_stale_webhook,
                     force_attachment_links=True, version=version, replace_existing=replace_existing,
                 )
-                return
             raise
 
         async with self._room_group_lock(key):
@@ -813,12 +814,13 @@ class ListenerCog(commands.Cog):
                     ids = list(dict.fromkeys([link.translated_message_id for link in existing] + failed))
                     await self.bot.store.mark_pending_room_deletion(*key, False)
                     await self.bot.store.replace_bridge_message_links(*key, destination_member.channel_id, ids)
-            return
+            return False
 
         await self._after_room_copy_delivery(
             message, destination_member.channel_id, sent_ids, reply_preview,
             translated=translated, version=version,
         )
+        return bool(sent_ids) and self._room_delivery_current(key, version)
 
     async def _edit_existing_room_copy(
         self, key: tuple[int, int, int], destination_channel_id: int, webhook,
@@ -857,6 +859,8 @@ class ListenerCog(commands.Cog):
                             webhook, key[0], destination_channel_id, ids[len(chunks):],
                         )
                         updated_ids = ids[:len(chunks)] + failed
+                        if failed:
+                            raise RuntimeError("Could not remove surplus translation parts")
             finally:
                 # Keep newly created parts discoverable even if an edit/delete arrives mid-request.
                 if updated_ids != ids:
@@ -1221,6 +1225,11 @@ class ListenerCog(commands.Cog):
             return
         version = self._room_versions.get(key, 0) + 1
         self._room_versions[key] = version
+        async with self._room_group_lock(key):
+            if not self._room_delivery_current(key, version):
+                return
+            if not await self.bot.store.mark_pending_room_edit(*key):
+                return
         # Lifecycle work must not be dropped when the passive translation queue is full.
         await self._refresh_room_message(*key, version=version)
 
@@ -1244,11 +1253,15 @@ class ListenerCog(commands.Cog):
             if user_settings.opt_out or not self._room_delivery_current(key, version):
                 return
             members = await self.bot.store.list_translation_room_channels(room.room_id)
-            await self._broadcast_room_message(
+            delivered = await self._broadcast_room_message(
                 message, room, members, version=version, replace_existing=True,
             )
+            if delivered:
+                async with self._room_group_lock(key):
+                    if self._room_delivery_current(key, version):
+                        await self.bot.store.finish_pending_room_edit(*key)
         except discord.NotFound:
-            return
+            await self._handle_room_delete(*key)
         except Exception:
             log.exception("Failed to refresh translation-room edit for message %s", message_id)
 
@@ -1314,6 +1327,18 @@ class ListenerCog(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         await self._retry_pending_room_deletions()
+        await self._retry_pending_room_edits()
+
+    async def _retry_pending_room_edits(self) -> None:
+        for key in await self.bot.store.list_pending_room_edits():
+            if self.bot.get_guild(key[0]) is None or not self.bot.guild_access_allowed(key[0]):
+                continue
+            async with self._room_group_lock(key):
+                if self._room_deleted.get(key) or not await self.bot.store.has_pending_room_edit(*key):
+                    continue
+                version = self._room_versions.get(key, 0) + 1
+                self._room_versions[key] = version
+            await self._refresh_room_message(*key, version=version)
 
     async def _retry_pending_room_deletions(self) -> None:
         for guild_id, channel_id, message_id, delete_origin in await self.bot.store.list_pending_room_deletions():

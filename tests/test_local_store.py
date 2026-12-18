@@ -110,6 +110,23 @@ class LocalStoreTests(unittest.TestCase):
             self.assertFalse(reopened.has_pending_room_deletion_sync(1, 10, 100))
             self.assertEqual(reopened.get_bridge_message_links_sync(1, 10, 100), [])
 
+    def test_pending_edits_survive_restart_and_deletion_supersedes_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            self.assertTrue(store.mark_pending_room_edit_sync(1, 10, 100))
+            self.assertTrue(store.mark_pending_room_edit_sync(1, 10, 100))
+            reopened = LocalStore(path)
+            reopened.initialize_sync()
+            self.assertEqual(reopened.list_pending_room_edits_sync(), [(1, 10, 100)])
+            reopened.mark_pending_room_deletion_sync(1, 10, 100, True)
+            self.assertFalse(reopened.has_pending_room_edit_sync(1, 10, 100))
+            self.assertFalse(reopened.mark_pending_room_edit_sync(1, 10, 100))
+            self.assertTrue(reopened.mark_pending_room_edit_sync(1, 10, 101))
+            reopened.finish_pending_room_edit_sync(1, 10, 101)
+            self.assertEqual(reopened.list_pending_room_edits_sync(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

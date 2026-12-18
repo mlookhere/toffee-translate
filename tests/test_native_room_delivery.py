@@ -51,6 +51,7 @@ def isolated_listener():
         "_edit_existing_room_copy", "_after_room_copy_delivery", "_refresh_room_message",
         "_delete_mapped_room_copies", "_retry_pending_room_deletions", "on_raw_message_edit",
         "_broadcast_room_message", "_consume_background_task", "_attachment_link_fallbacks",
+        "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
@@ -71,7 +72,7 @@ def isolated_listener():
         "room_chunks": room_chunks, "room_body": room_body, "room_description": room_description,
         "attachment_fallback": attachment_fallback, "PreparedAttachment": PreparedAttachment,
         "asyncio": asyncio, "defaultdict": defaultdict, "BRIDGE_CONTENT_LIMIT": 1950,
-        "is_translatable_message": is_translatable_message,
+        "is_translatable_message": is_translatable_message, "TranslationError": ValueError,
     }
     exec(compile("from __future__ import annotations\n" + ast.unparse(module), "listeners_delivery_subset.py", "exec"), scope)
     return scope["IsolatedListener"]()
@@ -98,6 +99,10 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             has_pending_room_deletion=AsyncMock(return_value=False),
             list_pending_room_deletions=AsyncMock(return_value=[]),
             finish_pending_room_deletion=AsyncMock(),
+            mark_pending_room_edit=AsyncMock(return_value=True),
+            has_pending_room_edit=AsyncMock(return_value=True),
+            list_pending_room_edits=AsyncMock(return_value=[]),
+            finish_pending_room_edit=AsyncMock(),
             get_bridge_message_links_for_destination=AsyncMock(
                 return_value=[SimpleNamespace(translated_message_id=501)]
             ),
@@ -590,3 +595,60 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._resolve_room_source_language = AsyncMock()
         await self.cog._broadcast_room_message(self.message, room, members)
         self.cog._resolve_room_source_language.assert_not_awaited()
+
+    async def test_edit_journal_written_before_refresh(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        async def refresh(*args, **kwargs):
+            self.store.mark_pending_room_edit.assert_awaited_once_with(*key)
+            self.assertEqual(kwargs["version"], 2)
+        self.cog._refresh_room_message = AsyncMock(side_effect=refresh)
+        await self.cog.on_raw_message_edit(SimpleNamespace(
+            guild_id=1, channel_id=10, message_id=100, data={"content": "New text"},
+        ))
+        self.cog._refresh_room_message.assert_awaited_once()
+
+    async def test_reconnect_retries_latest_edit_generation(self):
+        key = (1, 10, 100)
+        self.store.list_pending_room_edits.return_value = [key]
+        self.cog._room_versions[key] = 4
+        self.cog._refresh_room_message = AsyncMock()
+        await self.cog._retry_pending_room_edits()
+        self.cog._refresh_room_message.assert_awaited_once_with(*key, version=5)
+
+    async def test_failed_edit_remains_pending_and_stale_success_cannot_clear_new_edit(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True, room_id=1))
+        self.message.webhook_id = None
+        self.message.author.bot = False
+        self.message.author.id = 123
+        self.destination.fetch_message = AsyncMock(return_value=self.message)
+        self.store.get_user = AsyncMock(return_value=SimpleNamespace(opt_out=False))
+        self.store.list_translation_room_channels = AsyncMock(return_value=[self.member])
+        self.cog._broadcast_room_message = AsyncMock(return_value=False)
+        await self.cog._refresh_room_message(*key, version=2)
+        self.store.finish_pending_room_edit.assert_not_awaited()
+
+        async def newer_edit(*args, **kwargs):
+            self.cog._room_versions[key] = 3
+            return True
+        self.cog._broadcast_room_message.side_effect = newer_edit
+        await self.cog._refresh_room_message(*key, version=2)
+        self.store.finish_pending_room_edit.assert_not_awaited()
+        self.cog._broadcast_room_message.side_effect = None
+        self.cog._broadcast_room_message.return_value = True
+        await self.cog._refresh_room_message(*key, version=3)
+        self.store.finish_pending_room_edit.assert_awaited_once_with(*key)
+
+    async def test_failed_surplus_removal_does_not_report_edit_success(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        self.store.get_bridge_message_links_for_destination.return_value = [
+            SimpleNamespace(translated_message_id=501), SimpleNamespace(translated_message_id=502),
+        ]
+        self.webhook.delete_message.side_effect = RuntimeError("Discord unavailable")
+        self.assertFalse(await self.cog._safe_send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Short", translated=False,
+            prepared_attachments=(), version=2, replace_existing=True,
+        ))
+        self.store.replace_bridge_message_links.assert_not_awaited()
