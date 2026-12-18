@@ -795,10 +795,11 @@ class ListenerCog(commands.Cog):
                 sent = await webhook.send(**kwargs)
                 if sent is not None:
                     sent_ids.append(sent.id)
-        except discord.NotFound:
+        except discord.NotFound as exc:
             if sent_ids:
-                await self._delete_room_webhook_messages(webhook, key[0], destination_member.channel_id, sent_ids)
-            if retry_stale_webhook and self._room_delivery_current(key, version):
+                await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
+                raise
+            if retry_stale_webhook and getattr(exc, "code", None) == 10015 and self._room_delivery_current(key, version):
                 await self.bot.bridge_webhooks.invalidate(message.guild.id, destination_member.channel_id)
                 return await self._send_pretranslated_room_copy(
                     message, room, destination_member, rendered=rendered, translated=translated,
@@ -809,8 +810,9 @@ class ListenerCog(commands.Cog):
             raise
         except discord.HTTPException as exc:
             if sent_ids:
-                await self._delete_room_webhook_messages(webhook, key[0], destination_member.channel_id, sent_ids)
-            if files and not sent_ids and not force_attachment_links:
+                await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
+                raise
+            if files and not force_attachment_links and getattr(exc, "status", None) in (400, 413):
                 log.warning(
                     "Attachment upload failed for room message %s -> %s; retrying with attachment links: %s",
                     message.id, destination_member.channel_id, exc,
@@ -861,6 +863,18 @@ class ListenerCog(commands.Cog):
             room_id=room_id, language=destination_member.language,
         )
         return len(sent_ids) == len(chunks) and self.bot.guild_access_allowed(key[0]) and self._room_delivery_current(key, version)
+
+    async def _retain_partial_room_delivery(self, key: tuple[int, int, int], destination_channel_id: int, sent_ids: list[int]) -> None:
+        # Acknowledge only IDs Discord returned. Never blindly resend an ambiguous
+        # multipart request, and preserve known parts for subsequent reconciliation.
+        async with self._room_group_lock(key):
+            existing = await self.bot.store.get_bridge_message_links_for_destination(*key, destination_channel_id)
+            ids = list(dict.fromkeys([link.translated_message_id for link in existing] + sent_ids))
+            await self.bot.store.replace_bridge_message_links(*key, destination_channel_id, ids)
+            if self._room_deleted.get(key):
+                await self.bot.store.mark_pending_room_deletion(*key, False)
+            else:
+                await self.bot.store.mark_pending_room_edit(*key)
 
     async def _edit_existing_room_copy(
         self, key: tuple[int, int, int], destination_channel_id: int, webhook,
@@ -960,6 +974,11 @@ class ListenerCog(commands.Cog):
             log.warning("Translation-room destination %s cannot host a webhook", destination_member.channel_id)
             return
 
+        if not await self._room_route_active(
+            (message.guild.id, message.channel.id, message.id),
+            destination_member.channel_id, destination_member.room_id, destination_member.language,
+        ):
+            return
         rendered, translated = await self._translated_room_content(
             message,
             destination_member.language,

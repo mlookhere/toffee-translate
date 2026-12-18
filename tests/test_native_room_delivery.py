@@ -53,6 +53,7 @@ def isolated_listener():
         "_broadcast_room_message", "_consume_background_task", "_attachment_link_fallbacks",
         "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
         "_discard_room_edit", "_recover_room_lifecycle", "on_resumed", "_room_route_active",
+        "_retain_partial_room_delivery",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
@@ -745,3 +746,27 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             prepared_attachments=(),
         ))
         self.webhook.send.assert_not_awaited()
+
+    async def test_partial_send_failure_keeps_confirmed_ids_for_recovery(self):
+        self.store.get_bridge_message_links_for_destination.return_value = []
+        self.webhook.send.side_effect = [SimpleNamespace(id=501), RuntimeError("Discord connection interrupted")]
+        with self.assertRaises(RuntimeError):
+            await self.cog._send_pretranslated_room_copy(
+                self.message, None, self.member, rendered="x" * 2100, translated=False,
+                prepared_attachments=(),
+            )
+        self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501])
+        self.store.mark_pending_room_edit.assert_awaited_once_with(1, 10, 100)
+        self.webhook.delete_message.assert_not_awaited()
+
+    async def test_ambiguous_upload_failure_does_not_trigger_blind_repost(self):
+        error = RuntimeError("upstream response lost")
+        error.status = 502
+        self.webhook.send.side_effect = error
+        attachment = PreparedAttachment("image.png", False, "https://example.org/image.png", b"image")
+        with self.assertRaises(RuntimeError):
+            await self.cog._send_pretranslated_room_copy(
+                self.message, None, self.member, rendered="Image", translated=False,
+                prepared_attachments=(attachment,),
+            )
+        self.webhook.send.assert_awaited_once()

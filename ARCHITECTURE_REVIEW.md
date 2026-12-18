@@ -40,3 +40,7 @@ Official Discord webhook APIs support username/avatar overrides and ordinary con
 ## Release acceptance
 
 Four or more language views with simultaneous human speakers, duplicate display-language channel, foreign text in source, cross-language replies, images/GIFs/spoilers, emoji/mentions, edit/delete/reactions, permission denial, provider failure, reconnect, restart, role/channel isolation, and opt-out. Compare desktop and mobile Discord rendering. Validate production VPS performance separately. Track permissions in PERMISSIONS.md and roadmap #9. No platform rewrite or dependency/model upgrade is justified by this review alone.
+
+### Lifecycle follow-up
+
+Revalidate active source/destination membership, room identity and target language directly in SQLite before progressive webhook delivery and edits; the room cache is not an authority for sends. Already-in-flight HTTP requests cannot be atomically revoked. Retain known successful multipart IDs after a later request fails. Do not blindly retry ambiguous upload failures. This is not exactly-once delivery: unknown IDs after lost responses, replacement webhook ownership, durable destination snapshots and initial-delivery reconciliation remain tracked in #12. Pending edits can still be affected by topology changes before recovery; #12 must bind retry work to its original room/destination scope.
