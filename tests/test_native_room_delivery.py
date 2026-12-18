@@ -144,6 +144,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_recovery_lock = asyncio.Lock()
         self.cog._room_delivery_locks = WeakValueDictionary()
         self.cog._room_translation_cache = TTLCache(100, 180)
+        self.cog._room_dispatch_inputs = TTLCache(100, 60)
         # The reply refresh is exercised separately; don't leave a sleeping task here.
         self.cog._spawn = lambda coroutine: coroutine.close()
         self.message = SimpleNamespace(
@@ -1008,3 +1009,63 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         result = SimpleNamespace(translated="Old", source="en", target="ko", engine="gemini")
         self.cog._remember_room_results(self.message, key, 1, {"ko": result})
         self.assertIsNone(self.cog._room_translation_cache.get((key, 1, self.message.content, "ko")))
+
+    async def test_dispatcher_integrates_real_outbox_and_native_sender(self):
+        import tempfile
+        from unittest.mock import Mock
+        from translator_bot.db import LocalStore, StateStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            local = LocalStore(Path(directory) / "state.sqlite3")
+            store = StateStore(local, "discord", "en", 60)
+            await store.initialize()
+            local.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            local.link_translation_channel_sync(1, 10, 30, "es", 99)
+            self.bot.store = store
+            self.message.author.id = 123
+            self.message.author.bot = False
+            self.message.webhook_id = None
+            self.destination.fetch_message = AsyncMock(return_value=self.message)
+            self.bot.app_emojis.prewarm = AsyncMock()
+            self.bot.settings.first_visible_soft_deadline_seconds = 0.1
+            self.cog._prepare_room_attachments = AsyncMock(return_value=())
+            self.cog._resolve_room_source_language = AsyncMock(return_value=SimpleNamespace(
+                language="en", method="test", confidence=None, margin=None,
+            ))
+            self.bot.engine.should_refine_room_message = Mock(return_value=False)
+            results = {
+                "ko": SimpleNamespace(translated="번역", source="en", target="ko", engine="Google NMT"),
+                "es": SimpleNamespace(translated="Original text", source="en", target="es", engine="Original-language safety mirror"),
+            }
+            self.bot.engine.start_translate_many_fast = Mock(return_value=SimpleNamespace(
+                final_task=asyncio.create_task(asyncio.sleep(0)), snapshot=lambda: results,
+            ))
+            key = (1, 10, 100)
+            self.assertEqual(await store.enqueue_room_deliveries(*key), 2)
+            ready = await store.ready_room_deliveries(time.time())
+            await self.cog._dispatch_room_batch(key, ready)
+            self.bot.engine.start_translate_many_fast.assert_called_once()
+            self.assertEqual(set(self.bot.engine.start_translate_many_fast.call_args.args[1]), {"ko", "es"})
+            self.webhook.send.assert_awaited_once()
+            self.assertEqual(self.webhook.send.await_args.kwargs["content"], "번역")
+            remaining = await store.list_room_deliveries()
+            self.assertEqual([(row.destination_channel_id, row.state) for row in remaining], [(30, "pending")])
+            self.assertEqual(remaining[0].attempts, 1)
+            links = await store.get_bridge_message_links(*key)
+            self.assertEqual([(link.destination_channel_id, link.translated_message_id) for link in links], [(20, 501)])
+
+    async def test_source_deleted_before_first_copy_cancels_real_outbox(self):
+        import tempfile
+        from translator_bot.db import LocalStore, StateStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            local = LocalStore(Path(directory) / "state.sqlite3")
+            store = StateStore(local, "discord", "en", 60)
+            await store.initialize()
+            local.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            self.bot.store = store
+            key = (1, 10, 100)
+            self.assertEqual(await store.enqueue_room_deliveries(*key), 1)
+            await self.cog._handle_room_delete(*key)
+            self.assertEqual(await store.list_room_deliveries(), [])
+            self.webhook.send.assert_not_awaited()
