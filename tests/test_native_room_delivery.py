@@ -53,7 +53,7 @@ def isolated_listener():
         "_broadcast_room_message", "_consume_background_task", "_attachment_link_fallbacks",
         "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
         "_discard_room_edit", "_recover_room_lifecycle", "on_resumed", "_room_route_active",
-        "_retain_partial_room_delivery",
+        "_retain_partial_room_delivery", "_delete_room_channel_messages",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
@@ -657,6 +657,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(translated_message_id=501), SimpleNamespace(translated_message_id=502),
         ]
         self.webhook.delete_message.side_effect = RuntimeError("Discord unavailable")
+        self.original.delete.side_effect = PermissionError("Missing Manage Messages")
         self.assertFalse(await self.cog._safe_send_pretranslated_room_copy(
             self.message, None, self.member, rendered="Short", translated=False,
             prepared_attachments=(), version=2, replace_existing=True,
@@ -863,3 +864,20 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.mark_pending_room_edit.assert_awaited_once_with(1, 10, 100)
         self.original.delete.assert_not_awaited()
         self.webhook.send.assert_not_awaited()
+
+    async def test_shrinking_old_webhook_parts_falls_back_to_channel_delete(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        self.store.get_bridge_message_links_for_destination.return_value = [
+            SimpleNamespace(translated_message_id=501), SimpleNamespace(translated_message_id=502),
+        ]
+        error = FileNotFoundError("wrong webhook")
+        error.code = 10008
+        self.webhook.delete_message.side_effect = error
+        self.assertTrue(await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Short", translated=False,
+            prepared_attachments=(), version=2, replace_existing=True,
+        ))
+        self.original.delete.assert_awaited_once()
+        self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501])
+        await self.cog._handle_room_delete(1, 20, 502)
+        self.original.delete.assert_awaited_once()

@@ -50,3 +50,5 @@ Existing-channel setup must continue to work without these grants. Explicitly pr
 Pending source edits also retry on a fresh or resumed Discord session. Recovery fetches the latest original using Read Message History and reuses the existing mapped messages. No new permissions are needed.
 
 Room recovery checks current linked-channel membership and destination language; pending source edits with a changed room membership snapshot are not replayed. No additional permission is required.
+
+Historical webhook recovery uses existing Manage Webhooks, Read Message History and Manage Messages grants. If a previous webhook no longer exists, a confirmed surviving copy may need replacement; its Discord ID, timestamp and reactions cannot be retained in that case. No new permission is required.

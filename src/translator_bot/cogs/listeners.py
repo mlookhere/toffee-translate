@@ -919,6 +919,8 @@ class ListenerCog(commands.Cog):
                                     raise
                                 missing_id = ids[index]
                                 break
+                            if mapped.webhook_id is None:
+                                raise RuntimeError("Mapped message no longer has a webhook author.")
                             historical = await self.bot.bridge_webhooks.find_owned(channel, mapped.webhook_id)
                             if not await self._room_route_active(key, destination_channel_id, room_id, language):
                                 return []
@@ -936,8 +938,6 @@ class ListenerCog(commands.Cog):
                             if files is None:
                                 await self.bot.store.mark_pending_room_edit(*key)
                                 return []
-                            if mapped.webhook_id is None:
-                                raise RuntimeError("Mapped message no longer has a webhook author.")
                             webhook = await self.bot.bridge_webhooks.ensure_with_retry(channel)
                             if not await self._room_route_active(key, destination_channel_id, room_id, language):
                                 return []
@@ -970,14 +970,18 @@ class ListenerCog(commands.Cog):
                         sent = await webhook.send(
                             **kwargs, username=username, avatar_url=str(avatar) if avatar else None, wait=True,
                         )
-                        if sent is not None:
-                            updated_ids.append(sent.id)
+                        if sent is None:
+                            return []
+                        updated_ids.append(sent.id)
                 else:
                     if self._room_delivery_current(key, version) and len(chunks) < len(ids):
                         failed = await self._delete_room_webhook_messages(
                             webhook, key[0], destination_channel_id, ids[len(chunks):],
                         )
-                        updated_ids = ids[:len(chunks)] + failed
+                        if failed:
+                            channel = self.bot.get_channel(destination_channel_id) or await self.bot.fetch_channel(destination_channel_id)
+                            failed = await self._delete_room_channel_messages(channel, key[0], destination_channel_id, failed)
+                        updated_ids = updated_ids[:len(chunks)] + failed
                         if failed:
                             return []  # Incomplete edit; keep mappings and let recovery retry.
             finally:
@@ -1532,6 +1536,23 @@ class ListenerCog(commands.Cog):
                 log.warning("Could not delete room copy %s: %s", message_id, exc)
         return failed
 
+    async def _delete_room_channel_messages(self, channel, guild_id: int, channel_id: int, message_ids) -> list[int]:
+        failed = []
+        for message_id in message_ids:
+            key = (guild_id, channel_id, message_id)
+            self._room_internal_deletes.set(key, True)
+            try:
+                await channel.get_partial_message(message_id).delete()
+            except discord.NotFound as exc:
+                if getattr(exc, "code", None) != 10008:
+                    self._room_internal_deletes.pop(key)
+                    failed.append(message_id)
+            except (discord.Forbidden, discord.HTTPException, AttributeError) as exc:
+                self._room_internal_deletes.pop(key)
+                failed.append(message_id)
+                log.warning("Could not delete linked copy %s in channel %s: %s", message_id, channel_id, exc)
+        return failed
+
     async def _delete_mapped_room_copies(self, guild_id: int, links, *, exclude_id: int | None = None) -> bool:
         grouped: dict[int, list[int]] = defaultdict(list)
         for link in links:
@@ -1558,18 +1579,8 @@ class ListenerCog(commands.Cog):
                 failed = translated_ids
             # A deleted or inaccessible webhook may leave its messages behind. The bot
             # can still delete them through the channel with Manage Messages.
-            for message_id in failed:
-                key = (guild_id, destination_channel_id, message_id)
-                self._room_internal_deletes.set(key, True)
-                try:
-                    await channel.get_partial_message(message_id).delete()
-                except discord.NotFound:
-                    pass
-                except (discord.Forbidden, discord.HTTPException, AttributeError) as exc:
-                    self._room_internal_deletes.pop(key)
-                    complete = False
-                    log.warning("Could not delete linked copy %s in channel %s: %s",
-                                message_id, destination_channel_id, exc)
+            if await self._delete_room_channel_messages(channel, guild_id, destination_channel_id, failed):
+                complete = False
         return complete
 
     async def _delete_all_room_copies(
