@@ -37,3 +37,12 @@ This document records effective permissions required by ToffeeTranslate. The [li
 The new Manage Messages grant is pending until PR #11 is merged and deployed. Existing installed servers may require a manual role/channel-permission update; changing an invite URL does not automatically change current server grants.
 
 If deletion fails because a permission is missing, restore the grant and restart/reconnect the bot. Pending group deletions remain in SQLite until all members are confirmed deleted. No additional permission beyond the ledger is needed for recovery.
+
+## Planned optional setup grants (issue #13; not required or implemented yet)
+
+| Permission | Only needed for |
+| --- | --- |
+| Manage Channels | Automatic language-channel creation |
+| Manage Roles | Optional language-role assignment and channel permission overwrites |
+
+Existing-channel setup must continue to work without these grants. Explicitly preview and confirm any access changes; never require Administrator or modify unrelated roles. Check the role hierarchy and effective channel overrides. 
