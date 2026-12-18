@@ -236,6 +236,7 @@ The bot should have these permissions in every translation-room channel:
 - Embed Links
 - Attach Files
 - Manage Webhooks
+- Manage Messages (delete the original when any linked translation is removed)
 
 Enable **Message Content Intent** in the Discord Developer Portal.
 

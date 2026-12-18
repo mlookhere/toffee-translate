@@ -56,6 +56,7 @@ def _room_channel_permission_error(bot, guild: discord.Guild, channel) -> str | 
         (perms.embed_links, "Embed Links"),
         (perms.attach_files, "Attach Files"),
         (perms.manage_webhooks, "Manage Webhooks"),
+        (perms.manage_messages, "Manage Messages"),
     ]
     missing = [name for allowed, name in checks if not allowed]
     if missing:

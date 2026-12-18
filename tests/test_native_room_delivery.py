@@ -1,4 +1,7 @@
 import ast
+import asyncio
+from collections import defaultdict
+from weakref import WeakValueDictionary
 import io
 import logging
 import time
@@ -8,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from translator_bot.cache import TTLCache
 from translator_bot.room_presentation import (
     ReplyPreview, attachment_fallback, room_author_name, room_body, room_chunks,
     room_description, room_message_text,
@@ -40,7 +44,9 @@ def isolated_listener():
     selected = {
         "_send_pretranslated_room_copy", "_files_from_prepared", "_translation_tier",
         "_apply_room_translation_updates", "_refresh_room_reply_preview",
-        "_send_room_copy",
+        "_send_room_copy", "_room_group_lock", "_room_delivery_current",
+        "_handle_room_delete", "_delete_room_group", "_delete_room_webhook_messages",
+        "_delete_all_room_copies", "_delete_bulk_room_copies",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     isolated_class = ast.ClassDef(name="IsolatedListener", bases=[], keywords=[], body=methods, decorator_list=[])
@@ -54,7 +60,7 @@ def isolated_listener():
         "discord": discord, "io": io, "time": time, "log": logging.getLogger(__name__),
         "room_chunks": room_chunks, "room_body": room_body, "room_description": room_description,
         "attachment_fallback": attachment_fallback, "PreparedAttachment": PreparedAttachment,
-        "asyncio": __import__("asyncio"), "BRIDGE_CONTENT_LIMIT": 1950,
+        "asyncio": asyncio, "defaultdict": defaultdict, "BRIDGE_CONTENT_LIMIT": 1950,
     }
     exec(compile("from __future__ import annotations\n" + ast.unparse(module), "listeners_delivery_subset.py", "exec"), scope)
     return scope["IsolatedListener"]()
@@ -64,13 +70,18 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.webhook = SimpleNamespace(
             send=AsyncMock(return_value=SimpleNamespace(id=501)),
+            delete_message=AsyncMock(),
             edit_message=AsyncMock(),
             fetch_message=AsyncMock(),
         )
-        self.destination = SimpleNamespace(create_webhook=lambda: None)
+        self.original = SimpleNamespace(delete=AsyncMock())
+        self.destination = SimpleNamespace(create_webhook=lambda: None, get_partial_message=lambda _: self.original)
         self.store = SimpleNamespace(
             replace_bridge_message_links=AsyncMock(),
             record_usage=AsyncMock(),
+            get_bridge_origin_for_translated=AsyncMock(return_value=None),
+            get_bridge_message_links=AsyncMock(return_value=[]),
+            delete_bridge_message_links=AsyncMock(),
             get_bridge_message_links_for_destination=AsyncMock(
                 return_value=[SimpleNamespace(translated_message_id=501)]
             ),
@@ -88,6 +99,9 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog = isolated_listener()
         self.cog.bot = self.bot
         self.cog._room_versions = {}
+        self.cog._room_deleted = TTLCache(100, 3600)
+        self.cog._room_internal_deletes = TTLCache(100, 600)
+        self.cog._room_locks = WeakValueDictionary()
         # The reply refresh is exercised separately; don't leave a sleeping task here.
         self.cog._spawn = lambda coroutine: coroutine.close()
         self.message = SimpleNamespace(
@@ -180,3 +194,81 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.webhook.edit_message.await_count, 1)
         self.assertIn("https://discord.com/channels/1/20/499", posted.content)
         self.assertEqual(room_body(posted.content), "Best translation https://example.org/image.png")
+
+    def _linked_group(self):
+        self.store.get_bridge_message_links.return_value = [
+            SimpleNamespace(destination_channel_id=20, translated_message_id=501),
+            SimpleNamespace(destination_channel_id=30, translated_message_id=502),
+        ]
+
+    async def test_delete_original_invalidates_refinement_and_removes_all_copies(self):
+        self._linked_group()
+        self.cog._room_versions[(1, 10, 100)] = 1
+        await self.cog._handle_room_delete(1, 10, 100)
+        self.assertEqual([call.args[0] for call in self.webhook.delete_message.await_args_list], [501, 502])
+        self.store.delete_bridge_message_links.assert_awaited_once_with(1, 10, 100)
+        self.original.delete.assert_not_awaited()
+        self.assertFalse(self.cog._room_delivery_current((1, 10, 100), 1))
+
+    async def test_delete_translated_copy_cascades_back_to_original(self):
+        self._linked_group()
+        self.store.get_bridge_origin_for_translated.return_value = SimpleNamespace(
+            origin_channel_id=10, origin_message_id=100
+        )
+        await self.cog._handle_room_delete(1, 20, 501)
+        self.webhook.delete_message.assert_awaited_once_with(502)
+        self.original.delete.assert_awaited_once()
+        self.store.delete_bridge_message_links.assert_awaited_once_with(1, 10, 100)
+
+    async def test_bridge_generated_delete_events_do_not_cascade(self):
+        self._linked_group()
+        await self.cog._delete_all_room_copies(1, 10, 100, delete_links=True)
+        await self.cog._handle_room_delete(1, 20, 501)
+        await self.cog._handle_room_delete(1, 30, 502)
+        self.store.get_bridge_origin_for_translated.assert_not_awaited()
+        self.original.delete.assert_not_awaited()
+
+    async def test_bulk_delete_handles_multiple_members_of_one_group_once(self):
+        self._linked_group()
+        self.store.get_bridge_origin_for_translated.return_value = SimpleNamespace(
+            origin_channel_id=10, origin_message_id=100
+        )
+        await self.cog._delete_bulk_room_copies(1, 20, [501, 503])
+        self.original.delete.assert_awaited_once()
+        self.store.delete_bridge_message_links.assert_awaited_once()
+
+    async def test_delete_during_webhook_send_cleans_late_delivery(self):
+        async def send(**kwargs):
+            await self.cog._handle_room_delete(1, 10, 100)
+            return SimpleNamespace(id=501)
+        self.webhook.send.side_effect = send
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Translation", translated=False,
+            prepared_attachments=(),
+        )
+        self.webhook.delete_message.assert_awaited_once_with(501)
+        self.store.replace_bridge_message_links.assert_not_awaited()
+
+    async def test_copy_deleted_before_mapping_cascades_after_send(self):
+        self._linked_group()
+        async def send(**kwargs):
+            # Discord can deliver a deletion event before the send returns its ID.
+            self.store.get_bridge_message_links.return_value = []
+            await self.cog._handle_room_delete(1, 20, 501)
+            self._linked_group()
+            return SimpleNamespace(id=501)
+        self.webhook.send.side_effect = send
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Translation", translated=False,
+            prepared_attachments=(),
+        )
+        self.webhook.delete_message.assert_awaited_once_with(502)
+        self.original.delete.assert_awaited_once()
+
+    async def test_deleted_group_rejects_new_delivery(self):
+        await self.cog._handle_room_delete(1, 10, 100)
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Late", translated=False,
+            prepared_attachments=(),
+        )
+        self.webhook.send.assert_not_awaited()

@@ -6,6 +6,7 @@ import logging
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from weakref import WeakValueDictionary
 
 import discord
 from discord.ext import commands
@@ -52,6 +53,21 @@ class ListenerCog(commands.Cog):
         # Monotonic per-message generation guards prevent a background refinement
         # for an older edit from overwriting a newer mirrored copy.
         self._room_versions: dict[tuple[int, int, int], int] = {}
+        self._room_deleted: TTLCache[tuple[int, int, int], bool] = TTLCache(50000, 3600)
+        self._room_internal_deletes: TTLCache[tuple[int, int, int], bool] = TTLCache(50000, 600)
+        self._room_locks: WeakValueDictionary[tuple[int, int, int], asyncio.Lock] = WeakValueDictionary()
+
+    def _room_group_lock(self, key: tuple[int, int, int]) -> asyncio.Lock:
+        lock = self._room_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._room_locks[key] = lock
+        return lock
+
+    def _room_delivery_current(self, key: tuple[int, int, int], version: int | None) -> bool:
+        return not self._room_deleted.get(key) and (
+            version is None or self._room_versions.get(key) == version
+        )
 
     def _spawn(self, coro) -> bool:
         if len(self._tasks) >= self.bot.settings.max_passive_jobs:
@@ -160,6 +176,8 @@ class ListenerCog(commands.Cog):
             return
         pipeline_started = time.perf_counter()
         version_key = (message.guild.id, message.channel.id, message.id)
+        if self._room_deleted.get(version_key):
+            return
         version = self._room_versions.get(version_key, 0) + 1
         self._room_versions[version_key] = version
 
@@ -269,6 +287,13 @@ class ListenerCog(commands.Cog):
         if not emoji_task.done():
             emoji_task.add_done_callback(self._consume_background_task)
 
+        if not self._room_delivery_current(version_key, version):
+            if fast_job is not None:
+                fast_job.final_task.add_done_callback(self._consume_background_task)
+            if quality_task is not None:
+                quality_task.add_done_callback(self._consume_background_task)
+            return
+
         jobs = []
         for destination_member in destinations:
             if destination_member.channel_id == message.channel.id:
@@ -294,6 +319,7 @@ class ListenerCog(commands.Cog):
                     rendered=rendered,
                     translated=translated,
                     prepared_attachments=prepared_attachments,
+                    version=version,
                 )
             )
 
@@ -464,7 +490,7 @@ class ListenerCog(commands.Cog):
                     continue
             try:
                 webhook = await self.bot.bridge_webhooks.ensure(destination)
-                if not self.bot.guild_access_allowed(message.guild.id):
+                if not self.bot.guild_access_allowed(message.guild.id) or not self._room_delivery_current(version_key, version):
                     return
                 await webhook.edit_message(
                     links[0].translated_message_id,
@@ -589,6 +615,7 @@ class ListenerCog(commands.Cog):
             (perms.embed_links, "Embed Links"),
             (perms.attach_files, "Attach Files"),
             (perms.manage_webhooks, "Manage Webhooks"),
+            (perms.manage_messages, "Manage Messages"),
         ]
         return [name for allowed, name in checks if not allowed]
 
@@ -645,8 +672,12 @@ class ListenerCog(commands.Cog):
         prepared_attachments: tuple[PreparedAttachment, ...],
         retry_stale_webhook: bool = True,
         force_attachment_links: bool = False,
+        version: int | None = None,
     ) -> None:
         if destination_member.channel_id == message.channel.id:
+            return
+        key = (message.guild.id, message.channel.id, message.id)
+        if not self._room_delivery_current(key, version):
             return
         destination = self.bot.get_channel(destination_member.channel_id)
         if destination is None:
@@ -691,22 +722,26 @@ class ListenerCog(commands.Cog):
                 if index == 0:
                     if files:
                         kwargs["files"] = files
-                if not self.bot.guild_access_allowed(message.guild.id):
-                    return
+                if not self.bot.guild_access_allowed(message.guild.id) or not self._room_delivery_current(key, version):
+                    break
                 sent = await webhook.send(**kwargs)
                 if sent is not None:
                     sent_ids.append(sent.id)
         except discord.NotFound:
-            if retry_stale_webhook:
+            if sent_ids:
+                await self._delete_room_webhook_messages(webhook, key[0], destination_member.channel_id, sent_ids)
+            if retry_stale_webhook and self._room_delivery_current(key, version):
                 await self.bot.bridge_webhooks.invalidate(message.guild.id, destination_member.channel_id)
                 await self._send_pretranslated_room_copy(
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=False,
-                    force_attachment_links=force_attachment_links,
+                    force_attachment_links=force_attachment_links, version=version,
                 )
                 return
             raise
         except discord.HTTPException as exc:
+            if sent_ids:
+                await self._delete_room_webhook_messages(webhook, key[0], destination_member.channel_id, sent_ids)
             if files and not sent_ids and not force_attachment_links:
                 log.warning(
                     "Attachment upload failed for room message %s -> %s; retrying with attachment links: %s",
@@ -715,15 +750,30 @@ class ListenerCog(commands.Cog):
                 await self._send_pretranslated_room_copy(
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=retry_stale_webhook,
-                    force_attachment_links=True,
+                    force_attachment_links=True, version=version,
                 )
                 return
             raise
 
-        await self.bot.store.replace_bridge_message_links(
-            message.guild.id, message.channel.id, message.id,
-            destination_member.channel_id, sent_ids,
+        async with self._room_group_lock(key):
+            current = self.bot.guild_access_allowed(key[0]) and self._room_delivery_current(key, version)
+            if current and sent_ids:
+                await self.bot.store.replace_bridge_message_links(
+                    *key, destination_member.channel_id, sent_ids,
+                )
+        if not current:
+            await self._delete_room_webhook_messages(webhook, key[0], destination_member.channel_id, sent_ids)
+            return
+
+        # A destination can be deleted before the send response is mapped.
+        early_delete = next(
+            (sent_id for sent_id in sent_ids
+             if self._room_deleted.get((key[0], destination_member.channel_id, sent_id))),
+            None,
         )
+        if early_delete is not None:
+            await self._delete_room_group(key, trigger_id=early_delete, delete_origin=True)
+            return
         if reply_preview is not None and sent_ids:
             self._spawn(
                 self._refresh_room_reply_preview(
@@ -1022,6 +1072,8 @@ class ListenerCog(commands.Cog):
                 # Preserve any newer translation and automatic URL/media previews.
                 current_body = room_body(current_message.content)
                 updated_content = room_description(current_body, preview)
+                if not self._room_delivery_current(version_key, version):
+                    return
                 if updated_content != current_message.content and len(updated_content) <= 2000:
                     await webhook.edit_message(
                         copy_id, content=updated_content, allowed_mentions=discord.AllowedMentions.none()
@@ -1062,6 +1114,8 @@ class ListenerCog(commands.Cog):
             user_settings = await self.bot.store.get_user(message.author.id)
             if user_settings.opt_out:
                 return
+            if self._room_deleted.get((guild_id, channel_id, message_id)):
+                return
             await self._delete_all_room_copies(guild_id, channel_id, message_id, delete_links=True)
             members = await self.bot.store.list_translation_room_channels(room.room_id)
             await self._broadcast_room_message(message, room, members)
@@ -1072,36 +1126,62 @@ class ListenerCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        if payload.guild_id is None:
-            return
-        # If a mirrored webhook copy is manually removed (or removed during an
-        # edit refresh), only clean its reverse-link row. Never cascade backwards.
-        reverse = await self.bot.store.get_bridge_origin_for_translated(payload.guild_id, payload.message_id)
-        if reverse is not None:
-            await self.bot.store.delete_bridge_link_by_translated(payload.guild_id, payload.message_id)
-            return
-        self._spawn(
-            self._delete_all_room_copies(
-                payload.guild_id,
-                payload.channel_id,
-                payload.message_id,
-                delete_links=True,
-            )
-        )
+        if payload.guild_id is not None:
+            await self._handle_room_delete(payload.guild_id, payload.channel_id, payload.message_id)
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
-        if payload.guild_id is None:
-            return
-        self._spawn(self._delete_bulk_room_copies(payload.guild_id, payload.channel_id, payload.message_ids))
+        if payload.guild_id is not None:
+            await self._delete_bulk_room_copies(payload.guild_id, payload.channel_id, payload.message_ids)
 
     async def _delete_bulk_room_copies(self, guild_id: int, channel_id: int, message_ids) -> None:
         for message_id in message_ids:
-            reverse = await self.bot.store.get_bridge_origin_for_translated(guild_id, int(message_id))
-            if reverse is not None:
-                await self.bot.store.delete_bridge_link_by_translated(guild_id, int(message_id))
-                continue
-            await self._delete_all_room_copies(guild_id, channel_id, int(message_id), delete_links=True)
+            await self._handle_room_delete(guild_id, channel_id, int(message_id))
+
+    async def _handle_room_delete(self, guild_id: int, channel_id: int, message_id: int) -> None:
+        key = (guild_id, channel_id, message_id)
+        if self._room_internal_deletes.get(key) or self._room_deleted.get(key):
+            return
+        self._room_deleted.set(key, True)
+        self._room_versions.pop(key, None)
+        reverse = await self.bot.store.get_bridge_origin_for_translated(guild_id, message_id)
+        if reverse is None:
+            await self._delete_room_group(key, trigger_id=message_id, delete_origin=False, marked=True)
+        else:
+            origin = (guild_id, reverse.origin_channel_id, reverse.origin_message_id)
+            await self._delete_room_group(origin, trigger_id=message_id, delete_origin=True)
+
+    async def _delete_room_group(
+        self, key: tuple[int, int, int], *, trigger_id: int, delete_origin: bool, marked: bool = False,
+    ) -> None:
+        if not marked:
+            if self._room_deleted.get(key):
+                return
+            self._room_deleted.set(key, True)
+            self._room_versions.pop(key, None)
+        await self._delete_all_room_copies(*key, delete_links=True, exclude_id=trigger_id)
+        if delete_origin:
+            guild_id, channel_id, message_id = key
+            try:
+                channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+                await channel.get_partial_message(message_id).delete()
+            except discord.NotFound:
+                pass
+            except (discord.Forbidden, discord.HTTPException, AttributeError) as exc:
+                log.warning("Could not delete linked original %s in channel %s (Manage Messages required): %s",
+                            message_id, channel_id, exc)
+
+    async def _delete_room_webhook_messages(self, webhook, guild_id: int, channel_id: int, message_ids) -> None:
+        for message_id in message_ids:
+            key = (guild_id, channel_id, message_id)
+            self._room_internal_deletes.set(key, True)
+            try:
+                await webhook.delete_message(message_id)
+            except discord.NotFound:
+                pass
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                self._room_internal_deletes.pop(key)
+                log.warning("Could not delete room copy %s: %s", message_id, exc)
 
     async def _delete_all_room_copies(
         self,
@@ -1110,30 +1190,29 @@ class ListenerCog(commands.Cog):
         origin_message_id: int,
         *,
         delete_links: bool,
+        exclude_id: int | None = None,
     ) -> None:
-        links = await self.bot.store.get_bridge_message_links(guild_id, origin_channel_id, origin_message_id)
-        grouped: dict[int, list[int]] = defaultdict(list)
-        for link in links:
-            grouped[link.destination_channel_id].append(link.translated_message_id)
+        key = (guild_id, origin_channel_id, origin_message_id)
+        async with self._room_group_lock(key):
+            links = await self.bot.store.get_bridge_message_links(*key)
+            grouped: dict[int, list[int]] = defaultdict(list)
+            for link in links:
+                if link.translated_message_id != exclude_id:
+                    grouped[link.destination_channel_id].append(link.translated_message_id)
 
-        for destination_channel_id, translated_ids in grouped.items():
-            try:
-                channel = self.bot.get_channel(destination_channel_id) or await self.bot.fetch_channel(
-                    destination_channel_id
-                )
-                webhook = await self.bot.bridge_webhooks.ensure(channel)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException, RuntimeError):
-                continue
-            for translated_message_id in translated_ids:
+            for destination_channel_id, translated_ids in grouped.items():
                 try:
-                    await webhook.delete_message(translated_message_id)
-                except discord.NotFound:
-                    pass
-                except (discord.Forbidden, discord.HTTPException) as exc:
-                    log.debug("Could not delete room copy %s: %s", translated_message_id, exc)
+                    channel = self.bot.get_channel(destination_channel_id) or await self.bot.fetch_channel(
+                        destination_channel_id
+                    )
+                    webhook = await self.bot.bridge_webhooks.ensure(channel)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException, RuntimeError) as exc:
+                    log.warning("Could not access room copies in channel %s: %s", destination_channel_id, exc)
+                    continue
+                await self._delete_room_webhook_messages(webhook, guild_id, destination_channel_id, translated_ids)
 
-        if delete_links and links:
-            await self.bot.store.delete_bridge_message_links(guild_id, origin_channel_id, origin_message_id)
+            if delete_links and links:
+                await self.bot.store.delete_bridge_message_links(*key)
 
     # -------------------------------------------------------------------------
     # Legacy same-channel passive translation
