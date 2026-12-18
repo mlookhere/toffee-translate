@@ -231,3 +231,36 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.mark_pending_room_deletion_sync(1, 10, 100, False)
         self.assertEqual(self.store.recover_room_delivery_claims_sync(), 1)
         self.assertIsNone(self.store.claim_room_delivery_sync(1, 20, 0))
+
+    def test_concurrent_workers_claim_each_destination_only_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        self.store.enqueue_room_deliveries_sync(1, 10, 101)
+        destinations = [20, 30] * 6
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            claims = list(pool.map(lambda channel: self.store.claim_room_delivery_sync(1, channel, 0), destinations))
+        self.assertEqual(sorted((row.destination_channel_id, row.origin_message_id)
+                                for row in claims if row is not None), [(20, 100), (30, 100)])
+
+    def test_burst_drains_in_order_without_waiting_for_blocked_destination(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        originals = list(range(100, 140))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            counts = list(pool.map(lambda message_id: self.store.enqueue_room_deliveries_sync(1, 10, message_id),
+                                   reversed(originals)))
+        self.assertEqual(sum(counts), 80)
+        blocked = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.prepare_room_delivery_parts_sync(blocked.key, 1)
+        self.store.mark_room_delivery_uncertain_sync(blocked.key)
+        for message_id in originals:
+            delivery = self.store.claim_room_delivery_sync(1, 30, 0)
+            self.assertEqual(delivery.origin_message_id, message_id)
+            self.assertTrue(self.store.prepare_room_delivery_parts_sync(delivery.key, 1))
+            self.assertTrue(self.store.acknowledge_room_delivery_part_sync(delivery.key, 0, 1000 + message_id))
+            self.assertTrue(self.store.finish_mapped_room_delivery_sync(delivery.key))
+        self.assertIsNone(self.store.claim_room_delivery_sync(1, 30, 0))
+        self.assertIsNone(self.store.claim_room_delivery_sync(1, 20, 0))
+        self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (0, 1))
+        self.assertEqual(self.store.claim_room_delivery_sync(1, 20, 0).origin_message_id, 101)
