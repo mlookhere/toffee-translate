@@ -1,0 +1,10 @@
+discord.py==2.7.1
+aiohttp>=3.9,<4
+argostranslate==1.11.0
+lingua-language-detector==2.2.0
+python-dotenv>=1.0,<2.0
+torch>=2.5,<3
+transformers>=4.45,<5
+sentencepiece>=0.2,<1
+huggingface-hub>=0.28,<2
+ctranslate2==4.8.1
