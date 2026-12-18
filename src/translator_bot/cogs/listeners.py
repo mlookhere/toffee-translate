@@ -661,7 +661,9 @@ class ListenerCog(commands.Cog):
                     continue
 
             rendered = await self.bot.app_emojis.rewrite(result.translated)
-            reply_preview = await self._room_reply_preview(message, destination_member.channel_id)
+            reply_preview = await self._room_reply_preview(
+                message, destination_member.channel_id, destination_member.room_id, destination_member.language,
+            )
 
             fallback_lines = [
                 attachment_fallback(item.filename, item.url, spoiler=item.spoiler)
@@ -906,7 +908,9 @@ class ListenerCog(commands.Cog):
             log.warning("Translation-room destination %s cannot host a webhook", destination_member.channel_id)
             return False
 
-        reply_preview = await self._room_reply_preview(message, destination_member.channel_id)
+        reply_preview = await self._room_reply_preview(
+                message, destination_member.channel_id, destination_member.room_id, destination_member.language,
+            )
         body = rendered
 
         files, fallback_attachment_lines = self._files_from_prepared(
@@ -1272,7 +1276,9 @@ class ListenerCog(commands.Cog):
             source_language,
             context=context,
         )
-        reply_preview = await self._room_reply_preview(message, destination_member.channel_id)
+        reply_preview = await self._room_reply_preview(
+                message, destination_member.channel_id, destination_member.room_id, destination_member.language,
+            )
         body = rendered
 
         if force_attachment_links:
@@ -1425,28 +1431,41 @@ class ListenerCog(commands.Cog):
                 fallback_lines.append(attachment_fallback(attachment.filename, attachment.url, spoiler=attachment.is_spoiler()))
         return files, fallback_lines
 
-    async def _translated_reply_url(self, message: discord.Message, destination_channel_id: int) -> str | None:
+    async def _translated_reply_url(
+        self, message: discord.Message, destination_channel_id: int,
+        room_id: int, language: str,
+    ) -> str | None:
         reference = message.reference
         if reference is None or reference.message_id is None or message.guild is None:
+            return None
+        if (reference.channel_id or message.channel.id) != message.channel.id:
+            return None
+        if getattr(reference, "guild_id", None) not in (None, message.guild.id):
             return None
 
         referenced_id = int(reference.message_id)
         reverse = await self.bot.store.get_bridge_origin_for_translated(message.guild.id, referenced_id)
         if reverse is not None:
+            if reverse.destination_channel_id != message.channel.id:
+                return None
             origin_channel_id = reverse.origin_channel_id
             origin_message_id = reverse.origin_message_id
         else:
-            origin_channel_id = int(reference.channel_id or message.channel.id)
+            origin_channel_id = message.channel.id
             origin_message_id = referenced_id
 
+        # The parent must still belong to this room, not merely have an old
+        # bridge mapping from a previous channel configuration.
+        route_source = message.channel.id if origin_channel_id == destination_channel_id else origin_channel_id
+        if not await self.bot.store.room_route_active(
+            message.guild.id, route_source, destination_channel_id, room_id, language,
+        ):
+            return None
         if destination_channel_id == origin_channel_id:
             destination_message_id = origin_message_id
         else:
             links = await self.bot.store.get_bridge_message_links_for_destination(
-                message.guild.id,
-                origin_channel_id,
-                origin_message_id,
-                destination_channel_id,
+                message.guild.id, origin_channel_id, origin_message_id, destination_channel_id,
             )
             if not links:
                 return None
@@ -1458,48 +1477,36 @@ class ListenerCog(commands.Cog):
         )
 
     async def _room_reply_preview(
-        self, message: discord.Message, destination_channel_id: int
+        self, message: discord.Message, destination_channel_id: int,
+        room_id: int, language: str,
     ) -> ReplyPreview | None:
         reference = message.reference
         if reference is None or reference.message_id is None or message.guild is None:
             return None
+        if (reference.channel_id or message.channel.id) != message.channel.id:
+            return None
+        if getattr(reference, "guild_id", None) not in (None, message.guild.id):
+            return None
 
-        target_url = await self._translated_reply_url(message, destination_channel_id)
-        original_id = int(reference.message_id)
-        source_channel_id = int(reference.channel_id or message.channel.id)
         parent = reference.resolved if isinstance(reference.resolved, discord.Message) else None
+        author_name = room_author_name(parent) if parent is not None else "…"
+        target_url = await self._translated_reply_url(message, destination_channel_id, room_id, language)
         if target_url is not None:
-            target_message_id = int(target_url.rsplit("/", 1)[1])
-            if destination_channel_id == source_channel_id and target_message_id == original_id and parent is not None:
-                preview_message = parent
-            else:
-                try:
-                    destination = self.bot.get_channel(destination_channel_id)
-                    if destination is None:
-                        destination = await self.bot.fetch_channel(destination_channel_id)
-                    preview_message = await destination.fetch_message(target_message_id)
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException, AttributeError):
-                    preview_message = parent
-        else:
-            preview_message = parent
-
-        if preview_message is None:
             try:
-                source = self.bot.get_channel(source_channel_id)
-                if source is None:
-                    source = await self.bot.fetch_channel(source_channel_id)
-                preview_message = await source.fetch_message(original_id)
+                destination = self.bot.get_channel(destination_channel_id)
+                if destination is None:
+                    destination = await self.bot.fetch_channel(destination_channel_id)
+                preview_message = await destination.fetch_message(int(target_url.rsplit("/", 1)[1]))
+                preview_text = room_message_text(preview_message)
+                return ReplyPreview(
+                    room_author_name(preview_message), target_url,
+                    reply_excerpt(preview_text) if preview_text.strip() else "📎",
+                )
             except (discord.NotFound, discord.Forbidden, discord.HTTPException, AttributeError):
                 pass
-
-        if target_url is None:
-            target_url = (
-                f"https://discord.com/channels/{message.guild.id}/"
-                f"{source_channel_id}/{original_id}"
-            )
-        author_name = room_author_name(preview_message) if preview_message is not None else "Message"
-        preview_text = room_message_text(preview_message) if preview_message is not None else ""
-        return ReplyPreview(author_name, target_url, reply_excerpt(preview_text))
+        # Never copy a foreign-language excerpt or a source-channel jump URL.
+        # The compact neutral header can be upgraded once the local copy exists.
+        return ReplyPreview(author_name, None, "…")
 
     async def _refresh_room_reply_preview(
         self,
@@ -1516,7 +1523,7 @@ class ListenerCog(commands.Cog):
         if version is None:
             version = self._room_versions.get(version_key)
         last_preview = initial_preview
-        for delay in (0.6, 1.4):
+        for delay in (0.6, 1.4, 3.0):
             await asyncio.sleep(delay)
             if not self._room_delivery_current(version_key, version):
                 return
@@ -1525,10 +1532,8 @@ class ListenerCog(commands.Cog):
             )
             if not any(link.translated_message_id == copy_id for link in links):
                 return
-            if await self._translated_reply_url(message, destination_channel_id) is None:
-                continue
-            preview = await self._room_reply_preview(message, destination_channel_id)
-            if preview is None or preview == last_preview:
+            preview = await self._room_reply_preview(message, destination_channel_id, room_id, language)
+            if preview is None or preview.url is None or preview == last_preview:
                 continue
             try:
                 destination = self.bot.get_channel(destination_channel_id)

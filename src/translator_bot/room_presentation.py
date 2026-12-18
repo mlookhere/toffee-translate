@@ -7,7 +7,7 @@ from .text_utils import chunk_text
 
 _LEGACY_PROFILE = re.compile(r"^↗ \[Profile\]\(https://discord\.com/users/\d+\)\n?")
 _REPLY_HEADER = re.compile(
-    r"^↪ \[.+\]\(https://discord\.com/channels/\d+/\d+/\d+\)\n> [^\n]*\n\n",
+    r"^↪ (?:\[.+\]\(https://discord\.com/channels/\d+/\d+/\d+\)|\*\*.+\*\*)\n> [^\n]*\n\n",
 )
 _MARKDOWN_SPECIAL = re.compile(r"([\\\[\]()*_`~|>])")
 _PROFILE_URL = re.compile(r"https://discord\.com/users/\d+")
@@ -17,7 +17,7 @@ _MEDIA_FILE = re.compile(r"\.(?:png|jpe?g|gif|webp|avif|mp4|webm|mov)$", re.IGNO
 @dataclass(frozen=True, slots=True)
 class ReplyPreview:
     author_name: str
-    url: str
+    url: str | None
     excerpt: str
 
 
@@ -28,7 +28,8 @@ def profile_link(user_id: int) -> str:
 def reply_header(reply: ReplyPreview) -> str:
     name = _MARKDOWN_SPECIAL.sub(r"\\\1", reply.author_name[:80].replace("\n", " "))
     excerpt = " ".join(reply.excerpt.split())[:180]
-    return f"↪ [{name}]({reply.url})\n> {excerpt}\n\n"
+    label = f"[{name}]({reply.url})" if reply.url else f"**{name}**"
+    return f"↪ {label}\n> {excerpt}\n\n"
 
 
 def room_description(content: str, reply: ReplyPreview | None = None) -> str:

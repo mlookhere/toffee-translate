@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 from translator_bot.cache import TTLCache
 from translator_bot.text_utils import is_translatable_message
 from translator_bot.room_presentation import (
-    ReplyPreview, attachment_fallback, room_author_name, room_body, room_chunks,
+    ReplyPreview, attachment_fallback, reply_excerpt, room_author_name, room_body, room_chunks,
     room_description, room_message_text,
 )
 
@@ -44,7 +44,7 @@ def isolated_listener():
     listener = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ListenerCog")
     selected = {
         "_send_pretranslated_room_copy", "_files_from_prepared", "_translation_tier",
-        "_apply_room_translation_updates", "_refresh_room_reply_preview",
+        "_apply_room_translation_updates", "_refresh_room_reply_preview", "_room_reply_preview", "_translated_reply_url",
         "_send_room_copy", "_room_group_lock", "_room_delivery_current",
         "_handle_room_delete", "_delete_room_group", "_delete_room_webhook_messages",
         "_delete_all_room_copies", "_delete_bulk_room_copies",
@@ -66,7 +66,7 @@ def isolated_listener():
     isolated_class = ast.ClassDef(name="IsolatedListener", bases=[], keywords=[], body=methods, decorator_list=[])
     module = ast.fix_missing_locations(ast.Module(body=[isolated_class], type_ignores=[]))
     discord = SimpleNamespace(
-        File=FakeFile,
+        File=FakeFile, Message=SimpleNamespace,
         AllowedMentions=SimpleNamespace(none=lambda: None),
         HTTPException=RuntimeError, Forbidden=PermissionError, NotFound=FileNotFoundError,
     )
@@ -74,6 +74,8 @@ def isolated_listener():
         "discord": discord, "io": io, "time": time, "log": logging.getLogger(__name__),
         "room_chunks": room_chunks, "room_body": room_body, "room_description": room_description,
         "attachment_fallback": attachment_fallback, "PreparedAttachment": PreparedAttachment,
+        "ReplyPreview": ReplyPreview, "reply_excerpt": reply_excerpt,
+        "room_author_name": room_author_name, "room_message_text": room_message_text,
         "asyncio": asyncio, "defaultdict": defaultdict, "deque": deque, "BRIDGE_CONTENT_LIMIT": 1950,
         "is_translatable_message": is_translatable_message, "TranslationError": ValueError,
     }
@@ -227,11 +229,11 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_delayed_reply_refresh_replaces_header_without_touching_translation(self):
         preview = ReplyPreview("friend", "https://discord.com/channels/1/20/499", "New parent preview")
-        initial = ReplyPreview("friend", "https://discord.com/channels/1/10/101", "Original parent")
+        initial = ReplyPreview("friend", None, "…")
         self.cog._room_reply_preview.return_value = preview
         self.cog._translated_reply_url = AsyncMock(return_value=preview.url)
         self.cog._room_versions[(1, 10, 100)] = 1
-        posted = SimpleNamespace(content="↪ [friend](https://discord.com/channels/1/10/101)\n> Original parent\n\nBest translation https://example.org/image.png")
+        posted = SimpleNamespace(content=room_description("Best translation https://example.org/image.png", initial))
         self.webhook.fetch_message.return_value = posted
         async def edit(message_id, *, content, allowed_mentions):
             posted.content = content
@@ -1197,3 +1199,59 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.mark_room_delivery_uncertain.assert_awaited_once_with(delivery.key)
         self.store.retry_room_delivery.assert_not_awaited()
         self.store.acknowledge_room_delivery_part.assert_not_awaited()
+
+    def _reply_parent(self):
+        self.message.reference = SimpleNamespace(
+            channel_id=10, guild_id=1, message_id=101,
+            resolved=SimpleNamespace(content="Foreign source text", webhook_id=None,
+                                     author=SimpleNamespace(display_name="friend")),
+        )
+        del self.cog._room_reply_preview
+
+    async def test_reply_without_local_parent_uses_neutral_header_only(self):
+        self._reply_parent()
+        self.store.get_bridge_message_links_for_destination.return_value = []
+        preview = await self.cog._room_reply_preview(self.message, 20, 1, "ko")
+        self.assertEqual(preview, ReplyPreview("friend", None, "…"))
+        self.assertNotIn("Foreign source", room_description("답장", preview))
+        self.assertNotIn("/channels/", room_description("답장", preview))
+        self.assertEqual(room_body(room_description("답장", preview)), "답장")
+
+    async def test_reply_uses_local_parent_excerpt_and_jump(self):
+        self._reply_parent()
+        self.store.get_bridge_message_links_for_destination.return_value = [
+            SimpleNamespace(part_index=0, translated_message_id=499),
+        ]
+        self.destination.fetch_message = AsyncMock(return_value=SimpleNamespace(
+            content="이전 메시지", webhook_id=42, embeds=[],
+            author=SimpleNamespace(display_name="friend"),
+        ))
+        preview = await self.cog._room_reply_preview(self.message, 20, 1, "ko")
+        self.assertEqual(preview, ReplyPreview("friend", "https://discord.com/channels/1/20/499", "이전 메시지"))
+        self.destination.fetch_message.assert_awaited_once_with(499)
+
+    async def test_reply_from_translated_copy_points_to_original_in_destination(self):
+        self._reply_parent()
+        self.store.get_bridge_origin_for_translated.return_value = SimpleNamespace(
+            origin_channel_id=20, origin_message_id=777, destination_channel_id=10,
+        )
+        self.destination.fetch_message = AsyncMock(return_value=SimpleNamespace(
+            content="원본", webhook_id=None, author=SimpleNamespace(display_name="friend"),
+        ))
+        preview = await self.cog._room_reply_preview(self.message, 20, 1, "ko")
+        self.assertEqual(preview.url, "https://discord.com/channels/1/20/777")
+        self.assertEqual(preview.excerpt, "원본")
+
+    async def test_cross_channel_reference_never_fetches_or_quotes_parent(self):
+        self._reply_parent()
+        self.message.reference.channel_id = 999
+        self.assertIsNone(await self.cog._room_reply_preview(self.message, 20, 1, "ko"))
+        self.store.get_bridge_origin_for_translated.assert_not_awaited()
+
+    async def test_stale_parent_route_does_not_expose_old_copy(self):
+        self._reply_parent()
+        self.store.room_route_active.return_value = False
+        preview = await self.cog._room_reply_preview(self.message, 20, 1, "ko")
+        self.assertIsNone(preview.url)
+        self.assertEqual(preview.excerpt, "…")
+        self.store.get_bridge_message_links_for_destination.assert_not_awaited()
