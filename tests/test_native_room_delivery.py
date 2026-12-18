@@ -418,11 +418,14 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.destination.fetch_message = AsyncMock(return_value=self.message)
         self.store.get_translation_room_for_channel = AsyncMock(return_value=room)
         self.store.get_user = AsyncMock(return_value=SimpleNamespace(opt_out=False))
-        self.store.list_translation_room_channels = AsyncMock(return_value=[self.member])
+        source = SimpleNamespace(channel_id=10, enabled=True, language="en", room_id=1)
+        members = [source, self.member]
+        self.store.list_translation_room_channels = AsyncMock(return_value=members)
+        self.store.get_bridge_message_links.return_value = [SimpleNamespace(destination_channel_id=20)]
         self.cog._broadcast_room_message = AsyncMock()
         await self.cog._refresh_room_message(1, 10, 100, version=2)
         self.cog._broadcast_room_message.assert_awaited_once_with(
-            self.message, room, [self.member], version=2, replace_existing=True,
+            self.message, room, members, version=2, replace_existing=True,
         )
         self.webhook.delete_message.assert_not_awaited()
 
@@ -1173,3 +1176,24 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.cog._room_dispatch_inputs.get(key))
         self.assertEqual(self.cog._room_versions[key], 2)
         self.assertTrue(self.cog._room_dispatch_wake.is_set())
+
+    async def test_webhook_timeout_quarantines_claim_without_blind_retry(self):
+        from unittest.mock import patch
+        from translator_bot.db import RoomDelivery
+
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 1, 0)
+        self.store.claim_room_delivery.return_value = delivery
+        original_timeout = asyncio.timeout
+
+        async def slow_send(**kwargs):
+            await asyncio.sleep(10)
+
+        self.webhook.send.side_effect = slow_send
+        with patch.object(asyncio, "timeout", side_effect=lambda _: original_timeout(0.01)):
+            self.assertFalse(await self.cog._deliver_queued_room_copy(
+                self.message, None, self.member, delivery, rendered="Translated",
+                translated=False, prepared_attachments=(),
+            ))
+        self.store.mark_room_delivery_uncertain.assert_awaited_once_with(delivery.key)
+        self.store.retry_room_delivery.assert_not_awaited()
+        self.store.acknowledge_room_delivery_part.assert_not_awaited()

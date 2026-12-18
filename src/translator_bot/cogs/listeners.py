@@ -291,13 +291,10 @@ class ListenerCog(commands.Cog):
 
         async with lock:
             try:
-                # Bound SDK rate-limit/network waits. If a request may have gone
-                # out, cancellation is an uncertain outcome, never a blind retry.
-                async with asyncio.timeout(60):
-                    delivered = await self._send_pretranslated_room_copy(
-                        message, room, member, before_send=before_send, on_rejected=on_rejected,
-                        on_accepted=on_accepted, **kwargs,
-                    )
+                delivered = await self._send_pretranslated_room_copy(
+                    message, room, member, before_send=before_send, on_rejected=on_rejected,
+                    on_accepted=on_accepted, **kwargs,
+                )
                 if claim is not None:
                     async with self._room_group_lock(key[:3]):
                         if await self.bot.store.finish_mapped_room_delivery(key):
@@ -980,7 +977,13 @@ class ListenerCog(commands.Cog):
                 if before_send is not None and not await before_send(index, len(chunks)):
                     break
                 try:
-                    sent = await webhook.send(**kwargs)
+                    # Bound only the network request, not SQLite claim/receipt
+                    # commits. A timeout after starting a send is uncertain.
+                    if before_send is not None:
+                        async with asyncio.timeout(60):
+                            sent = await webhook.send(**kwargs)
+                    else:
+                        sent = await webhook.send(**kwargs)
                 except (discord.NotFound, discord.HTTPException) as exc:
                     # Only an explicit rejection from the send call itself proves
                     # that this attempt created no message. Later errors do not.
