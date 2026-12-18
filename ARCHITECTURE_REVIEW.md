@@ -1,0 +1,48 @@
+# Unified conversation architecture review
+
+Approved product contract: one conversation; every linked text channel is an equal participant with its own display language. The primary channel is a view, not a translation pivot. Original human posts stay in their source channel, untouched. Every other eligible member receives a direct rendering from the original; no duplicate source-channel messages, routine embeds, visible profile links, or foreign-language pending copies in strict mode.
+
+## Keep / port forward
+
+- Existing discord.py incoming webhooks (one per destination channel), original display name and avatar, normal message body, native attachments/previews.
+- SQLite room memberships and bridge message mappings; the original guild/channel/message tuple is already the logical message identity. Do not replace it with an additional ID system without need.
+- Hybrid Google/local CTranslate2/Qwen translation, per-message detection, grouped target languages, token protection, progressive quality and local-only operation.
+- Existing administration, usage, opt-out, commands and configuration. Additive migrations only. Python 3.12 Windows CPU VPS remains the production target.
+- One authoritative human message; mirror IDs are derived views. A normal Discord user can edit their original, not the webhook copy. An external webhook-token edit is not authorized to rewrite a human original or fan out as a new message. Handle tampering through explicit repair and token rotation, not reverse editing.
+
+## Audit findings and tracked acceptance
+
+| Area | Current behavior or gap | Follow-up |
+| --- | --- | --- |
+| Routing | Direct all-to-all already present; source excluded | #12: validate active membership at dispatch, exact same-language bypass, strict target-language output |
+| Delivery | Soft deadline posts original-language fallback, concurrent jobs can reorder and queue cap drops work | #12: strict delivery, per-destination order without global head-of-line blocking, bounded durable recovery and idempotent reconciliation |
+| Identity | Human display name/avatar copied, profile belongs to webhook | #4: private original-profile action, avoid source-channel disclosure |
+| Replies | Inline preview and mapped jump link; limited delayed refresh | #4: localized safe preview, eventual mapping reconciliation and stable reply IDs |
+| Media | Prefetch falls back to CDN link, late bytes not promoted | #4: preserve real attachments/ spoilers and upgrade fallback media without overwriting newer content |
+| Lifecycle | Draft #11 adds reverse deletion, pending-delete persistence, in-place edits, generation guards and multipart updates | #3: durable source-edit recovery and first-send/edit serialization added; review remaining failure cases and permissions behavior |
+| Reactions | Bot mirrors reaction presence, not remote individuals/counts | #3/#4: recheck mappings under lock; test add/remove, multipart and deletion |
+| Privacy | Linked channels deliberately share conversation content | #12/#13: only bridge explicitly approved channels, never silently cross access boundaries; explain shared visibility before setup |
+| Setup | Existing channel picker and /mirror commands | #13: guided /setup, optional channel creation and language roles; preserve existing setup |
+| Developer controls | Owner-only panel; permission/check coverage still incomplete | #5: authorization, pause/ban during queued work, audit and isolation |
+| Validation | Regression tests use mocked delivery and provider tests | #3: actual pinned SDK API contract tests; #7: real Windows/Discord acceptance and upgrades |
+| Performance | Provider pipeline and metrics exist; no new live VPS evidence | #6: benchmark first-visible and final latency, CPU/RAM, target fan-out and failure behavior |
+
+## Delivery semantics for #12
+
+Separate routing from rendering. An exact language match gets the original text, with Discord-safe token handling. A different-language destination receives only a valid translation, or no post until retry succeeds in strict mode. A language-neutral payload (media, URL, emoji, code) can be mirrored immediately. Do not claim perfect language detection or original message timestamp preservation. A user posting a foreign language directly in their own channel remains an unavoidable exception. Preserve the original-language legacy behavior only as an explicit compatibility option, not the strict default.
+
+Order translated deliveries within each destination using source event order, without holding other destinations or the gateway hostage. Preserve the existing logical message key and mappings. Persist only what recovery requires; prefer fetching original messages by ID rather than storing raw conversations. Check access, opt-out, membership and deletion state again before retrying. Never promise exactly-once delivery under ambiguous network responses without reconciliation.
+
+## Native fidelity boundaries
+
+Official Discord webhook APIs support username/avatar overrides and ordinary content/files; they do not accept a human author ID, original timestamp, or native reply message_reference. The APP label and webhook identity are platform-controlled. One bot cannot replicate other users' reactions as those users. See https://docs.discord.com/developers/resources/webhook and https://discordpy.readthedocs.io/en/latest/api.html. Do not use user tokens, self-bots or client modifications.
+
+## Release acceptance
+
+Four or more language views with simultaneous human speakers, duplicate display-language channel, foreign text in source, cross-language replies, images/GIFs/spoilers, emoji/mentions, edit/delete/reactions, permission denial, provider failure, reconnect, restart, role/channel isolation, and opt-out. Compare desktop and mobile Discord rendering. Validate production VPS performance separately. Track permissions in PERMISSIONS.md and roadmap #9. No platform rewrite or dependency/model upgrade is justified by this review alone.
+
+### Lifecycle follow-up
+
+Revalidate active source/destination membership, room identity and target language directly in SQLite before progressive webhook delivery and edits; the room cache is not an authority for sends. Already-in-flight HTTP requests cannot be atomically revoked. Retain known successful multipart IDs after a later request fails. Do not blindly retry ambiguous upload failures. This is not exactly-once delivery: unknown IDs after lost responses, replacement webhook ownership, durable destination snapshots and initial-delivery reconciliation remain tracked in #12. Pending source edits now record a room membership snapshot (IDs, language, membership timestamps only). Reconfigured-room pending edits are discarded instead of replayed; a new human edit can synchronize using the new configuration. Durable per-destination initial delivery snapshots and lost-response reconciliation remain #12.
+
+Historical webhook recovery: when a webhook reports a missing mapped message, verify via the channel API. Reuse the exact bot-owned historical webhook if executable. If the webhook no longer exists but its copy survives, a source edit can delete and replace that specific copy. Background refinement defers this repair to full source recovery so attachments are not silently discarded. A genuine channel-confirmed deletion triggers the normal group cascade. Unknown response IDs remain a delivery reconciliation problem in #12.

@@ -66,6 +66,17 @@ class BridgeWebhookManager:
         log.info("Created translation-room webhook %s in channel %s", webhook.id, channel.id)
         return webhook
 
+    async def find_owned(self, channel, webhook_id: int) -> discord.Webhook | None:
+        """Find the exact historical webhook, never substitute a different owner."""
+        for webhook in await channel.webhooks():
+            if webhook.id != webhook_id:
+                continue
+            owner_id = getattr(getattr(webhook, "user", None), "id", None)
+            if owner_id != getattr(self.bot.user, "id", None) or not webhook.token:
+                raise RuntimeError("Mapped webhook exists but is not executable by this bot.")
+            return webhook
+        return None
+
     async def _save(self, guild_id: int, channel_id: int, webhook: discord.Webhook) -> None:
         if not webhook.token:
             raise RuntimeError("Cannot persist a webhook without its token.")

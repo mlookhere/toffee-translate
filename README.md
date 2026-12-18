@@ -227,6 +227,8 @@ The bot cannot control provider-side processing. Read `CLOUD_PRIVACY_AND_TERMS.m
 
 ## Permissions
 
+See [the permission ledger](PERMISSIONS.md) for required grants and upgrade changes.
+
 The bot should have these permissions in every translation-room channel:
 
 - View Channel
@@ -236,6 +238,7 @@ The bot should have these permissions in every translation-room channel:
 - Embed Links
 - Attach Files
 - Manage Webhooks
+- Manage Messages (delete the original when any linked translation is removed)
 
 Enable **Message Content Intent** in the Discord Developer Portal.
 

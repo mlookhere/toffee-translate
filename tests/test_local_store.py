@@ -93,6 +93,91 @@ class LocalStoreTests(unittest.TestCase):
             members = store.list_translation_room_channels_sync(room.room_id)
             self.assertEqual({m.channel_id: m.language for m in members}, {100: "en", 200: "ko", 300: "es"})
 
+    def test_pending_room_deletion_survives_restart_until_atomic_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            store.replace_bridge_message_links_sync(1, 10, 100, 20, [501])
+            store.mark_pending_room_deletion_sync(1, 10, 100, True)
+            store.mark_pending_room_deletion_sync(1, 10, 100, False)
+            reopened = LocalStore(path)
+            reopened.initialize_sync()
+            self.assertEqual(reopened.list_pending_room_deletions_sync(), [(1, 10, 100, True)])
+            self.assertTrue(reopened.has_pending_room_deletion_sync(1, 10, 100))
+            self.assertIsNotNone(reopened.get_bridge_origin_for_translated_sync(1, 501))
+            reopened.finish_pending_room_deletion_sync(1, 10, 100)
+            self.assertFalse(reopened.has_pending_room_deletion_sync(1, 10, 100))
+            self.assertEqual(reopened.get_bridge_message_links_sync(1, 10, 100), [])
+
+    def test_pending_edits_survive_restart_and_deletion_supersedes_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            self.assertTrue(store.mark_pending_room_edit_sync(1, 10, 100))
+            self.assertTrue(store.mark_pending_room_edit_sync(1, 10, 100))
+            reopened = LocalStore(path)
+            reopened.initialize_sync()
+            self.assertEqual(reopened.list_pending_room_edits_sync(), [(1, 10, 100)])
+            reopened.mark_pending_room_deletion_sync(1, 10, 100, True)
+            self.assertFalse(reopened.has_pending_room_edit_sync(1, 10, 100))
+            self.assertFalse(reopened.mark_pending_room_edit_sync(1, 10, 100))
+            self.assertTrue(reopened.mark_pending_room_edit_sync(1, 10, 101))
+            reopened.finish_pending_room_edit_sync(1, 10, 101)
+            self.assertEqual(reopened.list_pending_room_edits_sync(), [])
+
+    def test_live_route_rejects_unlinked_reassigned_or_changed_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            self.assertTrue(store.room_route_active_sync(1, 10, 20, room.room_id, "ko"))
+            self.assertFalse(store.room_route_active_sync(1, 10, 10, room.room_id, "en"))
+            self.assertFalse(store.room_route_active_sync(2, 10, 20, room.room_id, "ko"))
+            store.set_translation_room_channel_language_sync(1, 20, "es")
+            self.assertFalse(store.room_route_active_sync(1, 10, 20, room.room_id, "ko"))
+            self.assertTrue(store.room_route_active_sync(1, 10, 20, room.room_id, "es"))
+            store.remove_translation_room_channel_sync(1, 20)
+            other = store.link_translation_channel_sync(1, 30, 20, "es", 99)
+            self.assertFalse(store.room_route_active_sync(1, 10, 20, room.room_id, "es"))
+            self.assertTrue(store.room_route_active_sync(1, 30, 20, other.room_id, "es"))
+
+    def test_pending_edit_scope_rejects_topology_changes_and_accepts_new_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            self.assertTrue(store.mark_pending_room_edit_sync(1, 10, 100))
+            self.assertTrue(store.pending_room_edit_scope_matches_sync(1, 10, 100))
+            store.link_translation_channel_sync(1, 10, 30, "es", 99)
+            reopened = LocalStore(path)
+            reopened.initialize_sync()
+            self.assertFalse(reopened.pending_room_edit_scope_matches_sync(1, 10, 100))
+            self.assertTrue(reopened.mark_pending_room_edit_sync(1, 10, 100))
+            self.assertTrue(reopened.pending_room_edit_scope_matches_sync(1, 10, 100))
+            reopened.set_translation_room_channel_language_sync(1, 20, "zh")
+            self.assertFalse(reopened.pending_room_edit_scope_matches_sync(1, 10, 100))
+            reopened.remove_translation_room_channel_sync(1, 20)
+            self.assertFalse(reopened.mark_pending_room_edit_sync(1, 20, 101))
+
+    def test_legacy_draft_edit_journal_without_scope_is_not_replayed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            conn = sqlite3.connect(path)
+            try:
+                conn.execute("CREATE TABLE pending_room_edits (guild_id INTEGER, origin_channel_id INTEGER, origin_message_id INTEGER, PRIMARY KEY(guild_id, origin_channel_id, origin_message_id))")
+                conn.execute("INSERT INTO pending_room_edits VALUES (1,10,100)")
+                conn.commit()
+            finally:
+                conn.close()
+            store = LocalStore(path)
+            store.initialize_sync()
+            self.assertEqual(store.list_pending_room_edits_sync(), [(1, 10, 100)])
+            self.assertFalse(store.pending_room_edit_scope_matches_sync(1, 10, 100))
+
 
 if __name__ == "__main__":
     unittest.main()
