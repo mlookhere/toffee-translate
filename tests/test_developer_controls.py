@@ -1,3 +1,4 @@
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -52,7 +53,7 @@ class DeveloperControlStoreTests(unittest.TestCase):
         self.store.set_developer_control_sync(123, "banned", 999)
         self.store.initialize_sync()
         self.assertEqual(self.store.list_developer_controls_sync(), {123: "banned"})
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM developer_audit").fetchone()[0], 1)
 
 
