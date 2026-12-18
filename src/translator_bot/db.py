@@ -848,6 +848,15 @@ class LocalStore:
                 """, (delivery.room_id, *delivery.key[:3]),
             ).fetchone() is not None
 
+    def has_room_deliveries_sync(self, key: tuple[int, int, int], destination_channel_id: int | None = None) -> bool:
+        with self._connect() as conn:
+            clause = "guild_id=? AND origin_channel_id=? AND origin_message_id=?"
+            values = key
+            if destination_channel_id is not None:
+                clause += " AND destination_channel_id=?"
+                values = (*key, destination_channel_id)
+            return conn.execute(f"SELECT 1 FROM room_delivery_outbox WHERE {clause} LIMIT 1", values).fetchone() is not None
+
     def finish_mapped_room_delivery_sync(self, key: tuple[int, int, int, int]) -> bool:
         """Complete a successful sender only if its returned IDs have been mapped."""
         with self._connect() as conn:
@@ -1453,6 +1462,9 @@ class StateStore:
 
     async def room_delivery_scope_active(self, delivery: RoomDelivery) -> bool:
         return await asyncio.to_thread(self.local.room_delivery_scope_active_sync, delivery)
+
+    async def has_room_deliveries(self, key: tuple[int, int, int], destination_channel_id: int | None = None) -> bool:
+        return await asyncio.to_thread(self.local.has_room_deliveries_sync, key, destination_channel_id)
 
     async def finish_mapped_room_delivery(self, key: tuple[int, int, int, int]) -> bool:
         return await asyncio.to_thread(self.local.finish_mapped_room_delivery_sync, key)
