@@ -81,3 +81,36 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.assertTrue(self.store.confirm_room_delivery_sync(claim.key, [501]))
         self.assertFalse(self.store.confirm_room_delivery_sync(claim.key, [501]))
         self.assertEqual(len(self.store.get_bridge_message_links_sync(1, 10, 100)), 1)
+
+    def test_ready_heads_and_exact_claim_prevent_wrong_message_send(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 101)
+        later = self.store.ready_room_deliveries_sync(0)[0]
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        self.assertIsNone(self.store.claim_room_delivery_sync(1, 20, 0, later.key))
+        ready = self.store.ready_room_deliveries_sync(0)
+        self.assertEqual([d.origin_message_id for d in ready], [100, 100])
+
+    def test_unsent_backoff_does_not_claim_or_block_other_destination(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        key = (1, 10, 100, 20)
+        self.assertTrue(self.store.defer_room_delivery_sync(key, 10))
+        self.assertEqual([d.destination_channel_id for d in self.store.ready_room_deliveries_sync(10)], [30])
+        self.assertEqual(len(self.store.ready_room_deliveries_sync(11)), 2)
+        self.assertEqual(self.store.list_room_deliveries_sync()[0].state, "pending")
+
+    def test_claim_scope_checks_revision_and_deletion(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        delivery = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.assertTrue(self.store.room_delivery_scope_active_sync(delivery))
+        self.store.set_translation_room_channel_language_sync(1, 20, "es")
+        self.assertFalse(self.store.room_delivery_scope_active_sync(delivery))
+        self.assertTrue(self.store.cancel_pending_room_deliveries_sync(delivery.key[:3]))
+        self.assertEqual([d.key for d in self.store.list_room_deliveries_sync()], [delivery.key])
+
+    def test_mapped_completion_requires_link_and_current_claim(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        delivery = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.assertFalse(self.store.finish_mapped_room_delivery_sync(delivery.key))
+        self.store.replace_bridge_message_links_sync(*delivery.key, [501])
+        self.assertTrue(self.store.finish_mapped_room_delivery_sync(delivery.key))
+        self.assertEqual([d.destination_channel_id for d in self.store.list_room_deliveries_sync()], [30])

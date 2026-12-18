@@ -764,7 +764,109 @@ class LocalStore:
              delivery.destination_channel_id, delivery.destination_revision, delivery.language),
         ).fetchone() is not None
 
-    def claim_room_delivery_sync(self, guild_id: int, destination_channel_id: int, now: float) -> RoomDelivery | None:
+    def ready_room_deliveries_sync(self, now: float, limit: int = 32) -> list[RoomDelivery]:
+        """Return independent pending heads; prune obsolete unsent scopes."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT q.* FROM room_delivery_outbox q
+                WHERE q.state='pending' AND q.available_at<=?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM room_delivery_outbox older
+                      WHERE older.guild_id=q.guild_id AND older.destination_channel_id=q.destination_channel_id
+                        AND older.origin_message_id<q.origin_message_id
+                  )
+                ORDER BY q.origin_message_id LIMIT ?
+                """, (now, limit),
+            ).fetchall()
+            ready = []
+            for row in rows:
+                delivery = RoomDelivery(**dict(row))
+                if not self._delivery_scope_matches(conn, delivery):
+                    conn.execute(
+                        """
+                        DELETE FROM room_delivery_outbox WHERE guild_id=? AND origin_channel_id=?
+                          AND origin_message_id=? AND destination_channel_id=? AND state='pending'
+                        """, delivery.key,
+                    )
+                    continue
+                if conn.execute(
+                    """
+                    SELECT 1 FROM translation_rooms r
+                    LEFT JOIN guild_settings g ON g.guild_id=r.guild_id
+                    WHERE r.room_id=? AND r.enabled=1 AND COALESCE(g.enabled,1)=1
+                      AND NOT EXISTS (SELECT 1 FROM developer_guild_controls c WHERE c.guild_id=r.guild_id)
+                    """, (delivery.room_id,),
+                ).fetchone():
+                    ready.append(delivery)
+            return ready
+
+    def defer_room_delivery_sync(self, key: tuple[int, int, int, int], now: float) -> bool:
+        """Back off an unsent item without recording a Discord send claim."""
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                UPDATE room_delivery_outbox SET available_at=? + MIN(60, 1 << MIN(attempts, 6)),
+                    attempts=attempts+1
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+                  AND state='pending'
+                """, (now, *key),
+            ).rowcount == 1
+
+    def cancel_pending_room_deliveries_sync(self, key: tuple[int, int, int], destination_channel_id: int | None = None) -> bool:
+        """Cancel only unsent work; return whether any unresolved claims remain."""
+        with self._connect() as conn:
+            clause = "guild_id=? AND origin_channel_id=? AND origin_message_id=?"
+            values = key
+            if destination_channel_id is not None:
+                clause += " AND destination_channel_id=?"
+                values = (*key, destination_channel_id)
+            conn.execute(f"DELETE FROM room_delivery_outbox WHERE {clause} AND state='pending'", values)
+            return conn.execute(f"SELECT 1 FROM room_delivery_outbox WHERE {clause} LIMIT 1", values).fetchone() is not None
+
+    def room_delivery_scope_active_sync(self, delivery: RoomDelivery) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM room_delivery_outbox WHERE guild_id=? AND origin_channel_id=?
+                  AND origin_message_id=? AND destination_channel_id=? AND state='sending'
+                """, delivery.key,
+            ).fetchone()
+            if not row or not self._delivery_scope_matches(conn, delivery):
+                return False
+            return conn.execute(
+                """
+                SELECT 1 FROM translation_rooms r
+                LEFT JOIN guild_settings g ON g.guild_id=r.guild_id
+                WHERE r.room_id=? AND r.enabled=1 AND COALESCE(g.enabled,1)=1
+                  AND NOT EXISTS (SELECT 1 FROM developer_guild_controls c WHERE c.guild_id=r.guild_id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pending_room_deletions d WHERE d.guild_id=?
+                        AND d.origin_channel_id=? AND d.origin_message_id=?
+                  )
+                """, (delivery.room_id, *delivery.key[:3]),
+            ).fetchone() is not None
+
+    def finish_mapped_room_delivery_sync(self, key: tuple[int, int, int, int]) -> bool:
+        """Complete a successful sender only if its returned IDs have been mapped."""
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                DELETE FROM room_delivery_outbox
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+                  AND state='sending'
+                  AND EXISTS (
+                      SELECT 1 FROM bridge_message_links l WHERE l.guild_id=room_delivery_outbox.guild_id
+                      AND l.origin_channel_id=room_delivery_outbox.origin_channel_id
+                      AND l.origin_message_id=room_delivery_outbox.origin_message_id
+                      AND l.destination_channel_id=room_delivery_outbox.destination_channel_id
+                  )
+                """, key,
+            ).rowcount == 1
+
+    def claim_room_delivery_sync(self, guild_id: int, destination_channel_id: int, now: float,
+                                 expected_key: tuple[int, int, int, int] | None = None) -> RoomDelivery | None:
         """Atomically claim the oldest known outstanding delivery for one destination.
 
         Claim immediately before an external send, not while translating. Sending
@@ -800,6 +902,8 @@ class LocalStore:
                         """, delivery.key,
                     )
                     continue
+                if expected_key is not None and delivery.key != expected_key:
+                    return None
                 if delivery.available_at > now:
                     return None
                 if not conn.execute(
@@ -1338,8 +1442,24 @@ class StateStore:
     async def list_room_deliveries(self) -> list[RoomDelivery]:
         return await asyncio.to_thread(self.local.list_room_deliveries_sync)
 
-    async def claim_room_delivery(self, guild_id: int, destination_channel_id: int, now: float) -> RoomDelivery | None:
-        return await asyncio.to_thread(self.local.claim_room_delivery_sync, guild_id, destination_channel_id, now)
+    async def ready_room_deliveries(self, now: float, limit: int = 32) -> list[RoomDelivery]:
+        return await asyncio.to_thread(self.local.ready_room_deliveries_sync, now, limit)
+
+    async def defer_room_delivery(self, key: tuple[int, int, int, int], now: float) -> bool:
+        return await asyncio.to_thread(self.local.defer_room_delivery_sync, key, now)
+
+    async def cancel_pending_room_deliveries(self, key: tuple[int, int, int], destination_channel_id: int | None = None) -> bool:
+        return await asyncio.to_thread(self.local.cancel_pending_room_deliveries_sync, key, destination_channel_id)
+
+    async def room_delivery_scope_active(self, delivery: RoomDelivery) -> bool:
+        return await asyncio.to_thread(self.local.room_delivery_scope_active_sync, delivery)
+
+    async def finish_mapped_room_delivery(self, key: tuple[int, int, int, int]) -> bool:
+        return await asyncio.to_thread(self.local.finish_mapped_room_delivery_sync, key)
+
+    async def claim_room_delivery(self, guild_id: int, destination_channel_id: int, now: float,
+                                  expected_key: tuple[int, int, int, int] | None = None) -> RoomDelivery | None:
+        return await asyncio.to_thread(self.local.claim_room_delivery_sync, guild_id, destination_channel_id, now, expected_key)
 
     async def retry_room_delivery(self, key: tuple[int, int, int, int], available_at: float) -> bool:
         return await asyncio.to_thread(self.local.retry_room_delivery_sync, key, available_at)
