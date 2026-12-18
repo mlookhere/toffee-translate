@@ -88,6 +88,9 @@ class ListenerCog(commands.Cog):
 
     async def cog_load(self) -> None:
         await self.bot.store.recover_room_delivery_claims()
+        for delivery in await self.bot.store.list_room_deliveries():
+            if delivery.state == "uncertain":
+                await self.bot.store.finish_mapped_room_delivery(delivery.key)
         self._room_dispatch_task = asyncio.create_task(self._room_dispatch_loop())
 
     def cog_unload(self) -> None:
@@ -256,7 +259,7 @@ class ListenerCog(commands.Cog):
         claim = None
         possibly_sent = 0
 
-        async def before_send() -> bool:
+        async def before_send(index: int, total: int) -> bool:
             nonlocal claim, possibly_sent
             if not self._room_delivery_current(key[:3], kwargs.get("version")):
                 return False
@@ -264,10 +267,17 @@ class ListenerCog(commands.Cog):
                 claim = await self.bot.store.claim_room_delivery(key[0], key[3], time.time(), key)
             if claim is None or not await self.bot.store.room_delivery_scope_active(claim):
                 return False
+            if index == 0 and not await self.bot.store.prepare_room_delivery_parts(key, total):
+                return False
             if not self._room_delivery_current(key[:3], kwargs.get("version")):
                 return False
             possibly_sent += 1
             return True
+
+        async def on_accepted(index: int, message_id: int) -> None:
+            async with self._room_group_lock(key[:3]):
+                if not await self.bot.store.acknowledge_room_delivery_part(key, index, message_id):
+                    raise RuntimeError("Could not persist acknowledged Discord message ID")
 
         def on_rejected() -> None:
             nonlocal possibly_sent
@@ -276,11 +286,13 @@ class ListenerCog(commands.Cog):
         async with lock:
             try:
                 delivered = await self._send_pretranslated_room_copy(
-                    message, room, member, before_send=before_send, on_rejected=on_rejected, **kwargs,
+                    message, room, member, before_send=before_send, on_rejected=on_rejected,
+                    on_accepted=on_accepted, **kwargs,
                 )
-                if delivered and claim is not None:
-                    if await self.bot.store.finish_mapped_room_delivery(key):
-                        return True
+                if claim is not None:
+                    async with self._room_group_lock(key[:3]):
+                        if await self.bot.store.finish_mapped_room_delivery(key):
+                            return bool(delivered)
             except asyncio.CancelledError:
                 # Startup recovery quarantines any sending row after interruption.
                 raise
@@ -292,7 +304,8 @@ class ListenerCog(commands.Cog):
                 if possibly_sent:
                     await self.bot.store.mark_room_delivery_uncertain(key)
                 else:
-                    await self.bot.store.retry_room_delivery(key, time.time() + min(60, 2 ** min(claim.attempts, 6)))
+                    if not await self.bot.store.retry_room_delivery(key, time.time() + min(60, 2 ** min(claim.attempts, 6))):
+                        await self.bot.store.mark_room_delivery_uncertain(key)
             return False
 
     async def _broadcast_room_message(
@@ -865,6 +878,7 @@ class ListenerCog(commands.Cog):
         replace_existing: bool = False,
         before_send=None,
         on_rejected=None,
+        on_accepted=None,
     ) -> bool:
         if destination_member.channel_id == message.channel.id:
             return False
@@ -949,7 +963,7 @@ class ListenerCog(commands.Cog):
                     break
                 if not self._room_delivery_current(key, version):
                     break
-                if before_send is not None and not await before_send():
+                if before_send is not None and not await before_send(index, len(chunks)):
                     break
                 try:
                     sent = await webhook.send(**kwargs)
@@ -961,9 +975,14 @@ class ListenerCog(commands.Cog):
                     raise
                 if sent is not None:
                     sent_ids.append(sent.id)
+                    if on_accepted is not None:
+                        await on_accepted(index, sent.id)
+                elif on_accepted is not None:
+                    raise RuntimeError("Discord returned no message ID for a queued send")
         except discord.NotFound as exc:
             if sent_ids:
-                await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
+                if on_accepted is None:
+                    await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
                 raise
             if retry_stale_webhook and getattr(exc, "code", None) == 10015 and self._room_delivery_current(key, version):
                 await self.bot.bridge_webhooks.invalidate(message.guild.id, destination_member.channel_id)
@@ -972,11 +991,13 @@ class ListenerCog(commands.Cog):
                     prepared_attachments=prepared_attachments, retry_stale_webhook=False,
                     force_attachment_links=force_attachment_links, version=version,
                     replace_existing=replace_existing, before_send=before_send, on_rejected=on_rejected,
+                    on_accepted=on_accepted,
                 )
             raise
         except discord.HTTPException as exc:
             if sent_ids:
-                await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
+                if on_accepted is None:
+                    await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
                 raise
             if files and not force_attachment_links and getattr(exc, "status", None) in (400, 413):
                 log.warning(
@@ -987,9 +1008,20 @@ class ListenerCog(commands.Cog):
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=retry_stale_webhook,
                     force_attachment_links=True, version=version, replace_existing=replace_existing,
-                    before_send=before_send, on_rejected=on_rejected,
+                    before_send=before_send, on_rejected=on_rejected, on_accepted=on_accepted,
                 )
             raise
+
+        if on_accepted is not None:
+            # Every returned ID is already durable. Keep it visible to deletion
+            # and edit recovery; never replace the acknowledged mapping wholesale.
+            if sent_ids and not self._room_deleted.get(key) and not self._room_delivery_current(key, version):
+                await self.bot.store.mark_pending_room_edit(*key)
+            await self._after_room_copy_delivery(
+                message, destination_member.channel_id, sent_ids, reply_preview,
+                translated=translated, version=version, room_id=room_id, language=destination_member.language,
+            )
+            return len(sent_ids) == len(chunks) and self._room_delivery_current(key, version)
 
         retained = False
         async with self._room_group_lock(key):

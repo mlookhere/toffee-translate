@@ -111,7 +111,8 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.enqueue_room_deliveries_sync(1, 10, 100)
         delivery = self.store.claim_room_delivery_sync(1, 20, 0)
         self.assertFalse(self.store.finish_mapped_room_delivery_sync(delivery.key))
-        self.store.replace_bridge_message_links_sync(*delivery.key, [501])
+        self.assertTrue(self.store.prepare_room_delivery_parts_sync(delivery.key, 1))
+        self.assertTrue(self.store.acknowledge_room_delivery_part_sync(delivery.key, 0, 501))
         self.assertTrue(self.store.finish_mapped_room_delivery_sync(delivery.key))
         self.assertEqual([d.destination_channel_id for d in self.store.list_room_deliveries_sync()], [30])
 
@@ -123,3 +124,37 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.upsert_guild_sync(GuildSettings(guild_id=1, enabled=False))
         ready = self.store.ready_room_deliveries_sync(0, limit=1)
         self.assertEqual([delivery.guild_id for delivery in ready], [2])
+
+    def test_partial_receipts_survive_restart_and_block_completion(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.assertTrue(self.store.prepare_room_delivery_parts_sync(claim.key, 2))
+        self.assertTrue(self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501))
+        self.assertFalse(self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 999))
+        self.assertFalse(self.store.retry_room_delivery_sync(claim.key, 10))
+        reopened = LocalStore(self.path)
+        reopened.initialize_sync()
+        reopened.recover_room_delivery_claims_sync()
+        self.assertFalse(reopened.finish_mapped_room_delivery_sync(claim.key))
+        self.assertEqual(reopened.get_bridge_origin_for_translated_sync(1, 501).origin_message_id, 100)
+
+    def test_fully_acknowledged_claim_can_finish_after_restart(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.prepare_room_delivery_parts_sync(claim.key, 2)
+        self.assertFalse(self.store.acknowledge_room_delivery_part_sync(claim.key, 1, 502))
+        self.assertTrue(self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501))
+        self.assertTrue(self.store.acknowledge_room_delivery_part_sync(claim.key, 1, 502))
+        reopened = LocalStore(self.path)
+        reopened.initialize_sync()
+        reopened.recover_room_delivery_claims_sync()
+        self.assertTrue(reopened.finish_mapped_room_delivery_sync(claim.key))
+        self.assertEqual([r.destination_channel_id for r in reopened.list_room_deliveries_sync()], [30])
+
+    def test_changed_scope_holds_acknowledged_claim_for_review(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.prepare_room_delivery_parts_sync(claim.key, 1)
+        self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501)
+        self.store.set_translation_room_channel_language_sync(1, 20, "es")
+        self.assertFalse(self.store.finish_mapped_room_delivery_sync(claim.key))

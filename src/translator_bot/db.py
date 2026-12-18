@@ -92,6 +92,7 @@ class RoomDelivery:
     state: str
     attempts: int
     available_at: float
+    expected_parts: int = 0
 
     @property
     def key(self) -> tuple[int, int, int, int]:
@@ -239,6 +240,7 @@ class LocalStore:
                     state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending', 'sending', 'uncertain')),
                     attempts INTEGER NOT NULL DEFAULT 0,
                     available_at REAL NOT NULL DEFAULT 0,
+                    expected_parts INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(guild_id, origin_channel_id, origin_message_id, destination_channel_id)
                 );
                 CREATE INDEX IF NOT EXISTS room_delivery_destination_idx
@@ -269,6 +271,9 @@ class LocalStore:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(pending_room_edits)")}
             if "room_scope" not in columns:
                 conn.execute("ALTER TABLE pending_room_edits ADD COLUMN room_scope TEXT NOT NULL DEFAULT ''")
+            outbox_columns = {row["name"] for row in conn.execute("PRAGMA table_info(room_delivery_outbox)")}
+            if "expected_parts" not in outbox_columns:
+                conn.execute("ALTER TABLE room_delivery_outbox ADD COLUMN expected_parts INTEGER NOT NULL DEFAULT 0")
             self._migrate_legacy_channel_mirrors(conn)
 
     def _migrate_legacy_channel_mirrors(self, conn: sqlite3.Connection) -> None:
@@ -860,22 +865,92 @@ class LocalStore:
                 values = (*key, destination_channel_id)
             return conn.execute(f"SELECT 1 FROM room_delivery_outbox WHERE {clause} LIMIT 1", values).fetchone() is not None
 
-    def finish_mapped_room_delivery_sync(self, key: tuple[int, int, int, int]) -> bool:
-        """Complete a successful sender only if its returned IDs have been mapped."""
+    def prepare_room_delivery_parts_sync(self, key: tuple[int, int, int, int], total: int) -> bool:
+        if total < 1:
+            raise ValueError("Expected at least one message part.")
         with self._connect() as conn:
             return conn.execute(
                 """
-                DELETE FROM room_delivery_outbox
+                UPDATE room_delivery_outbox SET expected_parts=?
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+                  AND state='sending' AND (expected_parts=0 OR expected_parts=?)
+                """, (total, *key, total),
+            ).rowcount == 1
+
+    def acknowledge_room_delivery_part_sync(self, key: tuple[int, int, int, int], index: int, message_id: int) -> bool:
+        """Immediately commit each returned Discord ID; never overwrite a different part."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT expected_parts FROM room_delivery_outbox
                 WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
                   AND state='sending'
-                  AND EXISTS (
-                      SELECT 1 FROM bridge_message_links l WHERE l.guild_id=room_delivery_outbox.guild_id
-                      AND l.origin_channel_id=room_delivery_outbox.origin_channel_id
-                      AND l.origin_message_id=room_delivery_outbox.origin_message_id
-                      AND l.destination_channel_id=room_delivery_outbox.destination_channel_id
-                  )
                 """, key,
-            ).rowcount == 1
+            ).fetchone()
+            if row is None or not 0 <= index < row["expected_parts"]:
+                return False
+            existing = conn.execute(
+                """
+                SELECT part_index, translated_message_id FROM bridge_message_links
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+                ORDER BY part_index
+                """, key,
+            ).fetchall()
+            if index < len(existing):
+                return existing[index]["part_index"] == index and existing[index]["translated_message_id"] == message_id
+            if index != len(existing):
+                return False
+            conn.execute(
+                """
+                INSERT INTO bridge_message_links(guild_id, origin_channel_id, origin_message_id,
+                    destination_channel_id, part_index, translated_message_id, updated_at)
+                VALUES(?,?,?,?,?,?,?)
+                """, (*key, index, message_id, _now()),
+            )
+            return True
+
+    @staticmethod
+    def _delivery_fully_acknowledged(conn: sqlite3.Connection, delivery: RoomDelivery) -> bool:
+        if delivery.expected_parts <= 0:
+            return False
+        rows = conn.execute(
+            """
+            SELECT part_index FROM bridge_message_links
+            WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+            ORDER BY part_index
+            """, delivery.key,
+        ).fetchall()
+        return [row["part_index"] for row in rows] == list(range(delivery.expected_parts))
+
+    def finish_mapped_room_delivery_sync(self, key: tuple[int, int, int, int]) -> bool:
+        """Finalize only a completely acknowledged claim, including restart recovery."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT * FROM room_delivery_outbox
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+                  AND state IN ('sending','uncertain')
+                """, key,
+            ).fetchone()
+            if row is None:
+                return False
+            delivery = RoomDelivery(**dict(row))
+            if not self._delivery_fully_acknowledged(conn, delivery):
+                return False
+            if not self._delivery_scope_matches(conn, delivery) and not conn.execute(
+                "SELECT 1 FROM pending_room_deletions WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                key[:3],
+            ).fetchone():
+                return False
+            conn.execute(
+                """
+                DELETE FROM room_delivery_outbox
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+                """, key,
+            )
+            return True
 
     def claim_room_delivery_sync(self, guild_id: int, destination_channel_id: int, now: float,
                                  expected_key: tuple[int, int, int, int] | None = None) -> RoomDelivery | None:
@@ -942,9 +1017,15 @@ class LocalStore:
         with self._connect() as conn:
             return conn.execute(
                 """
-                UPDATE room_delivery_outbox SET state='pending', available_at=?
+                UPDATE room_delivery_outbox SET state='pending', available_at=?, expected_parts=0
                 WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
                   AND state='sending'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM bridge_message_links l WHERE l.guild_id=room_delivery_outbox.guild_id
+                        AND l.origin_channel_id=room_delivery_outbox.origin_channel_id
+                        AND l.origin_message_id=room_delivery_outbox.origin_message_id
+                        AND l.destination_channel_id=room_delivery_outbox.destination_channel_id
+                  )
                 """, (available_at, *key),
             ).rowcount == 1
 
@@ -1468,6 +1549,12 @@ class StateStore:
 
     async def has_room_deliveries(self, key: tuple[int, int, int], destination_channel_id: int | None = None) -> bool:
         return await asyncio.to_thread(self.local.has_room_deliveries_sync, key, destination_channel_id)
+
+    async def prepare_room_delivery_parts(self, key: tuple[int, int, int, int], total: int) -> bool:
+        return await asyncio.to_thread(self.local.prepare_room_delivery_parts_sync, key, total)
+
+    async def acknowledge_room_delivery_part(self, key: tuple[int, int, int, int], index: int, message_id: int) -> bool:
+        return await asyncio.to_thread(self.local.acknowledge_room_delivery_part_sync, key, index, message_id)
 
     async def finish_mapped_room_delivery(self, key: tuple[int, int, int, int]) -> bool:
         return await asyncio.to_thread(self.local.finish_mapped_room_delivery_sync, key)

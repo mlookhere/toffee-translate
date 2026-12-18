@@ -100,7 +100,9 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             cancel_pending_room_deliveries=AsyncMock(return_value=False),
             claim_room_delivery=AsyncMock(),
             room_delivery_scope_active=AsyncMock(return_value=True),
-            finish_mapped_room_delivery=AsyncMock(return_value=True),
+            finish_mapped_room_delivery=AsyncMock(return_value=False),
+            prepare_room_delivery_parts=AsyncMock(return_value=True),
+            acknowledge_room_delivery_part=AsyncMock(return_value=True),
             retry_room_delivery=AsyncMock(),
             mark_room_delivery_uncertain=AsyncMock(),
             defer_room_delivery=AsyncMock(),
@@ -897,6 +899,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         from translator_bot.db import RoomDelivery
         delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 0, 0)
         self.store.claim_room_delivery.return_value = delivery
+        self.store.finish_mapped_room_delivery.return_value = True
         async def send(**kwargs):
             self.store.claim_room_delivery.assert_awaited_once()
             self.store.room_delivery_scope_active.assert_awaited_once_with(delivery)
@@ -975,7 +978,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.claim_room_delivery.return_value = delivery
         error = RuntimeError("later operation failed")
         error.status = 400
-        self.store.replace_bridge_message_links.side_effect = error
+        self.store.acknowledge_room_delivery_part.side_effect = error
         self.assertFalse(await self.cog._deliver_queued_room_copy(
             self.message, None, self.member, delivery, rendered="Translated",
             translated=False, prepared_attachments=(),
@@ -1069,3 +1072,22 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await self.cog._handle_room_delete(*key)
             self.assertEqual(await store.list_room_deliveries(), [])
             self.webhook.send.assert_not_awaited()
+
+    async def test_queued_multipart_acknowledges_first_before_second_request(self):
+        from translator_bot.db import RoomDelivery
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 0, 0)
+        self.store.claim_room_delivery.return_value = delivery
+        self.store.finish_mapped_room_delivery.return_value = True
+        async def send(**kwargs):
+            if self.webhook.send.await_count == 1:
+                return SimpleNamespace(id=501)
+            self.store.acknowledge_room_delivery_part.assert_awaited_once_with(delivery.key, 0, 501)
+            return SimpleNamespace(id=502)
+        self.webhook.send.side_effect = send
+        self.assertTrue(await self.cog._deliver_queued_room_copy(
+            self.message, None, self.member, delivery, rendered="x" * 2100,
+            translated=False, prepared_attachments=(),
+        ))
+        self.store.prepare_room_delivery_parts.assert_awaited_once_with(delivery.key, 2)
+        self.store.acknowledge_room_delivery_part.assert_awaited_with(delivery.key, 1, 502)
+        self.store.replace_bridge_message_links.assert_not_awaited()
