@@ -47,6 +47,7 @@ def isolated_listener():
         "_send_room_copy", "_room_group_lock", "_room_delivery_current",
         "_handle_room_delete", "_delete_room_group", "_delete_room_webhook_messages",
         "_delete_all_room_copies", "_delete_bulk_room_copies",
+        "_edit_existing_room_copy", "_after_room_copy_delivery", "_refresh_room_message",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     isolated_class = ast.ClassDef(name="IsolatedListener", bases=[], keywords=[], body=methods, decorator_list=[])
@@ -272,3 +273,107 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             prepared_attachments=(),
         )
         self.webhook.send.assert_not_awaited()
+
+    async def test_source_edit_reuses_existing_message_id_and_native_body(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Updated translation", translated=False,
+            prepared_attachments=(), version=2, replace_existing=True,
+        )
+        self.webhook.edit_message.assert_awaited_once_with(
+            501, content="Updated translation", allowed_mentions=None, attachments=[],
+        )
+        self.webhook.send.assert_not_awaited()
+        self.webhook.delete_message.assert_not_awaited()
+        self.store.replace_bridge_message_links.assert_not_awaited()
+
+    async def test_source_edit_replaces_attachments_without_reposting(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Updated image", translated=False,
+            prepared_attachments=(PreparedAttachment("new.png", False, "https://example.org/new.png", b"image"),),
+            version=2, replace_existing=True,
+        )
+        edit = self.webhook.edit_message.await_args
+        self.assertEqual(edit.args, (501,))
+        self.assertEqual(edit.kwargs["attachments"][0].filename, "new.png")
+        edit.kwargs["attachments"][0].close()
+        self.webhook.send.assert_not_awaited()
+
+    async def test_edit_growing_chunks_preserves_first_id_and_maps_new_part(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        self.webhook.send.return_value = SimpleNamespace(id=502)
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="x" * 2100, translated=False,
+            prepared_attachments=(), version=2, replace_existing=True,
+        )
+        self.assertEqual(self.webhook.edit_message.await_args.args, (501,))
+        self.webhook.send.assert_awaited_once()
+        self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501, 502])
+
+    async def test_edit_shrinking_chunks_keeps_first_and_suppresses_removed_part(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        self.store.get_bridge_message_links_for_destination.return_value = [
+            SimpleNamespace(translated_message_id=501), SimpleNamespace(translated_message_id=502),
+        ]
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Short", translated=False,
+            prepared_attachments=(), version=2, replace_existing=True,
+        )
+        self.assertEqual(self.webhook.edit_message.await_args.args, (501,))
+        self.webhook.delete_message.assert_awaited_once_with(502)
+        self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501])
+        await self.cog._handle_room_delete(1, 20, 502)
+        self.original.delete.assert_not_awaited()
+
+    async def test_edit_without_existing_mapping_creates_destination(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        self.store.get_bridge_message_links_for_destination.return_value = []
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="New translation", translated=False,
+            prepared_attachments=(), version=2, replace_existing=True,
+        )
+        self.webhook.send.assert_awaited_once()
+        self.webhook.edit_message.assert_not_awaited()
+        self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501])
+
+    async def test_stale_edit_never_touches_existing_copy(self):
+        self.cog._room_versions[(1, 10, 100)] = 3
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Outdated", translated=False,
+            prepared_attachments=(), version=2, replace_existing=True,
+        )
+        self.webhook.edit_message.assert_not_awaited()
+        self.webhook.send.assert_not_awaited()
+
+    async def test_refinement_rechecks_generation_after_waiting_for_group_lock(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        result = SimpleNamespace(translated="Old refinement", engine="google nmt", source="en", target="ko")
+        async with self.cog._room_group_lock(key):
+            task = asyncio.create_task(self.cog._apply_room_translation_updates(
+                self.message, [self.member], updates={"ko": result}, current={},
+                prepared_attachments=(), version_key=key, version=1,
+                metric="room_fast_finalized", pipeline_started=0,
+            ))
+            await asyncio.sleep(0)
+            self.cog._room_versions[key] = 2
+        await task
+        self.webhook.edit_message.assert_not_awaited()
+
+    async def test_refresh_fetches_latest_original_and_requests_in_place_delivery(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        room = SimpleNamespace(enabled=True, room_id=1)
+        self.message.webhook_id = None
+        self.message.author.bot = False
+        self.message.author.id = 123
+        self.destination.fetch_message = AsyncMock(return_value=self.message)
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=room)
+        self.store.get_user = AsyncMock(return_value=SimpleNamespace(opt_out=False))
+        self.store.list_translation_room_channels = AsyncMock(return_value=[self.member])
+        self.cog._broadcast_room_message = AsyncMock()
+        await self.cog._refresh_room_message(1, 10, 100, version=2)
+        self.cog._broadcast_room_message.assert_awaited_once_with(
+            self.message, room, [self.member], version=2, replace_existing=True,
+        )
+        self.webhook.delete_message.assert_not_awaited()

@@ -10,7 +10,9 @@
 
 - [ ] Message Content Intent enabled.
 - [ ] Bot invited with `bot` + `applications.commands` scopes.
-- [ ] Every room channel grants View Channel, Send Messages, Read Message History, Add Reactions, Embed Links, Attach Files, Manage Webhooks.
+- [ ] Every room channel grants View Channel, Send Messages, Read Message History, Add Reactions, Embed Links, Attach Files, Manage Webhooks, Manage Messages.
+- [ ] Review [PERMISSIONS.md](PERMISSIONS.md) and verify effective channel/category overrides in every linked room.
+- [ ] Test deletion from a translated copy with Manage Messages granted.
 
 ## Google Cloud Translation (recommended)
 

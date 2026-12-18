@@ -1,0 +1,37 @@
+# Discord permissions and installation ledger
+
+This document records effective permissions required by ToffeeTranslate. The [live roadmap ledger](https://github.com/mlookhere/toffee-translate/issues/9) tracks changes before they reach a release. Update both whenever a PR changes permissions, installation scopes, gateway intents or administrator requirements.
+
+## Bot permissions in every linked text channel
+
+| Permission | Since / status | Purpose |
+| --- | --- | --- |
+| View Channels | v1.8.1 baseline | See linked channels |
+| Send Messages | v1.8.1 baseline | Bot responses and room operation |
+| Read Message History | v1.8.1 baseline | Resolve replies, original messages and recovery |
+| Add Reactions | v1.8.1 baseline | Synchronize reactions |
+| Embed Links | v1.8.1 baseline | Normal media and URL previews, manual translation |
+| Attach Files | v1.8.1 baseline | Mirror attachments |
+| Manage Webhooks | v1.8.1 baseline | Create/reuse native-looking room webhooks |
+| **Manage Messages** | **PR #11 / issue #3, upcoming release** | Delete a human-authored original when a linked copy is deleted |
+
+## Installation and configuration
+
+- OAuth2 installation scopes: `bot` and `applications.commands`.
+- Enable **Message Content Intent** in the Discord Developer Portal and keep `ENABLE_MESSAGE_CONTENT=true`.
+- Guild, message and reaction gateway intents are enabled in code.
+- Server room administrators need Manage Server (Manage Guild) or Administrator for room-management commands. These are operator permissions, not bot permissions.
+- Developer actions are restricted to the Discord application owner or configured `OWNER_IDS`.
+- Users need access to application commands in the relevant channels to use manual translations and administrative commands appropriate to their roles.
+- The bot does **not** need Administrator. Application-owned emoji use does not require granting server-wide emoji-management permissions.
+
+## Upgrade checklist
+
+- [ ] Review all permission deltas in the roadmap and release notes.
+- [ ] Update the bot role in each participating server.
+- [ ] Inspect channel/category overrides; the effective permissions must be granted in every linked channel.
+- [ ] Confirm installation scopes and Message Content Intent.
+- [ ] Test original and translated-copy deletion, editing, reactions, native replies and media in a private test room.
+- [ ] Record any permission failures and recheck before enabling production rooms.
+
+The new Manage Messages grant is pending until PR #11 is merged and deployed. Existing installed servers may require a manual role/channel-permission update; changing an invite URL does not automatically change current server grants.

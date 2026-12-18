@@ -68,9 +68,10 @@ The installer intentionally refuses Python 3.13 for this release so the Windows 
    - Embed Links
    - Attach Files
    - Manage Webhooks
+   - Manage Messages (required for linked-copy deletion propagation)
 9. Use the generated URL to invite the bot to your Discord server.
 
-Do not give Administrator unless you intentionally want to; the permissions above are sufficient for the translation-room features.
+Administrator is not required. See [the permission ledger](PERMISSIONS.md) for changes and upgrade verification.
 
 ---
 
