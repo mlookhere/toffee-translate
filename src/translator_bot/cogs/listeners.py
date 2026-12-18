@@ -754,11 +754,12 @@ class ListenerCog(commands.Cog):
                     key, destination_member.channel_id, webhook, chunks, files,
                     username=username, avatar=avatar, version=version,
                     room_id=room_id, language=destination_member.language,
+                    prepared_attachments=prepared_attachments, force_attachment_links=force_attachment_links,
                 )
             except discord.NotFound:
                 raise
-            except discord.HTTPException:
-                if not files or force_attachment_links:
+            except discord.HTTPException as exc:
+                if not files or force_attachment_links or getattr(exc, "status", None) not in (400, 413):
                     raise
                 for item in files:
                     item.close()
@@ -880,8 +881,11 @@ class ListenerCog(commands.Cog):
         self, key: tuple[int, int, int], destination_channel_id: int, webhook,
         chunks: list[str], files: list[discord.File] | None, *, username: str, avatar,
         version: int | None, room_id: int, language: str,
+        prepared_attachments: tuple[PreparedAttachment, ...] = (),
+        force_attachment_links: bool = False,
     ) -> list[int] | None:
-        """Reuse existing message IDs; only add/remove parts when the chunk count changes."""
+        """Reuse existing IDs, or recover a copy whose historical webhook disappeared."""
+        missing_id = None
         async with self._room_group_lock(key):
             if not self._room_delivery_current(key, version):
                 return []
@@ -902,7 +906,66 @@ class ListenerCog(commands.Cog):
                     if index < len(ids):
                         if index == 0 and files is not None:
                             kwargs["attachments"] = files
-                        await webhook.edit_message(ids[index], **kwargs)
+                        try:
+                            await webhook.edit_message(ids[index], **kwargs)
+                        except discord.NotFound as exc:
+                            if getattr(exc, "code", None) not in (10008, 10015):
+                                raise
+                            channel = self.bot.get_channel(destination_channel_id) or await self.bot.fetch_channel(destination_channel_id)
+                            try:
+                                mapped = await channel.fetch_message(ids[index])
+                            except discord.NotFound as missing:
+                                if getattr(missing, "code", None) != 10008:
+                                    raise
+                                missing_id = ids[index]
+                                break
+                            historical = await self.bot.bridge_webhooks.find_owned(channel, mapped.webhook_id)
+                            if not await self._room_route_active(key, destination_channel_id, room_id, language):
+                                return []
+                            if not self._room_delivery_current(key, version):
+                                return []
+                            if index == 0 and files is not None:
+                                kwargs["attachments"], _ = self._files_from_prepared(
+                                    prepared_attachments, force_links=force_attachment_links,
+                                )
+                            if historical is not None:
+                                await historical.edit_message(ids[index], **kwargs)
+                                continue
+                            # Refinement cannot reconstruct a media-only copy safely.
+                            # Retry from the original with full media preparation instead.
+                            if files is None:
+                                await self.bot.store.mark_pending_room_edit(*key)
+                                return []
+                            if mapped.webhook_id is None:
+                                raise RuntimeError("Mapped message no longer has a webhook author.")
+                            webhook = await self.bot.bridge_webhooks.ensure_with_retry(channel)
+                            if not await self._room_route_active(key, destination_channel_id, room_id, language):
+                                return []
+                            if not self._room_delivery_current(key, version):
+                                return []
+                            # The exact mapped copy exists but its webhook is gone.
+                            # Delete it before replacement so confirmed failures never duplicate it.
+                            internal_key = (key[0], destination_channel_id, ids[index])
+                            self._room_internal_deletes.set(internal_key, True)
+                            try:
+                                await channel.get_partial_message(ids[index]).delete()
+                            except (discord.Forbidden, discord.HTTPException, discord.NotFound):
+                                self._room_internal_deletes.pop(internal_key)
+                                raise
+                            updated_ids.remove(ids[index])
+                            if not await self._room_route_active(key, destination_channel_id, room_id, language):
+                                return []
+                            if not self._room_delivery_current(key, version):
+                                return []
+                            replacement = await webhook.send(
+                                content=piece or None, username=username,
+                                avatar_url=str(avatar) if avatar else None, wait=True,
+                                allowed_mentions=discord.AllowedMentions.none(),
+                                files=kwargs.get("attachments", []),
+                            )
+                            if replacement is None:
+                                raise RuntimeError("Discord did not return a replacement message ID.")
+                            updated_ids.insert(index, replacement.id)
                     else:
                         sent = await webhook.send(
                             **kwargs, username=username, avatar_url=str(avatar) if avatar else None, wait=True,
@@ -923,9 +986,14 @@ class ListenerCog(commands.Cog):
                     await self.bot.store.replace_bridge_message_links(
                         *key, destination_channel_id, updated_ids,
                     )
-            if not self.bot.guild_access_allowed(key[0]) or not self._room_delivery_current(key, version):
-                return []
-            return updated_ids
+            if missing_id is None:
+                if not self.bot.guild_access_allowed(key[0]) or not self._room_delivery_current(key, version):
+                    return []
+                return updated_ids
+        # The channel API, not the webhook API, confirmed actual message deletion.
+        # Release the group lock before cascading to the original.
+        await self._delete_room_group(key, trigger_id=missing_id, delete_origin=True)
+        return []
 
     async def _after_room_copy_delivery(
         self, message: discord.Message, destination_channel_id: int, sent_ids: list[int],
@@ -1453,10 +1521,11 @@ class ListenerCog(commands.Cog):
             self._room_internal_deletes.set(key, True)
             try:
                 await webhook.delete_message(message_id)
-            except discord.NotFound as exc:
-                if getattr(exc, "code", None) == 10015:  # Unknown Webhook is not proof the message is gone.
-                    self._room_internal_deletes.pop(key)
-                    failed.append(message_id)
+            except discord.NotFound:
+                # An unknown message on a replacement webhook does not prove
+                # the channel message is absent. Let channel deletion verify it.
+                self._room_internal_deletes.pop(key)
+                failed.append(message_id)
             except (discord.Forbidden, discord.HTTPException) as exc:
                 self._room_internal_deletes.pop(key)
                 failed.append(message_id)

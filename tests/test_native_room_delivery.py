@@ -116,7 +116,11 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             get_channel=lambda channel_id: self.destination,
             get_guild=lambda guild_id: object(),
             fetch_channel=AsyncMock(return_value=self.destination),
-            bridge_webhooks=SimpleNamespace(ensure=AsyncMock(return_value=self.webhook)),
+            bridge_webhooks=SimpleNamespace(
+                ensure=AsyncMock(return_value=self.webhook),
+                ensure_with_retry=AsyncMock(return_value=self.webhook),
+                find_owned=AsyncMock(return_value=None),
+            ),
             store=self.store,
             guild_access_allowed=lambda guild_id: True,
             app_emojis=SimpleNamespace(rewrite=AsyncMock(side_effect=lambda text: text)),
@@ -787,3 +791,75 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.cog._refresh_room_message(*key, version=2)
         self.cog._broadcast_room_message.assert_not_awaited()
         self.store.finish_pending_room_edit.assert_awaited_once_with(*key)
+
+    async def test_edit_uses_exact_historical_webhook_without_reposting(self):
+        error = FileNotFoundError("wrong webhook")
+        error.code = 10008
+        self.webhook.edit_message.side_effect = error
+        historical = SimpleNamespace(edit_message=AsyncMock())
+        self.destination.fetch_message = AsyncMock(return_value=SimpleNamespace(webhook_id=42))
+        self.bot.bridge_webhooks.find_owned.return_value = historical
+        self.assertTrue(await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Updated", translated=False,
+            prepared_attachments=(), replace_existing=True,
+        ))
+        self.bot.bridge_webhooks.find_owned.assert_awaited_once_with(self.destination, 42)
+        historical.edit_message.assert_awaited_once_with(501, content="Updated", allowed_mentions=None, attachments=[])
+        self.webhook.send.assert_not_awaited()
+        self.original.delete.assert_not_awaited()
+
+    async def test_deleted_webhook_copy_replaced_only_after_channel_delete(self):
+        error = FileNotFoundError("webhook deleted")
+        error.code = 10015
+        self.webhook.edit_message.side_effect = error
+        self.destination.fetch_message = AsyncMock(return_value=SimpleNamespace(webhook_id=42))
+        self.webhook.send.return_value = SimpleNamespace(id=502)
+        async def send(**kwargs):
+            self.original.delete.assert_awaited_once()
+            return SimpleNamespace(id=502)
+        self.webhook.send.side_effect = send
+        self.assertTrue(await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Updated", translated=False,
+            prepared_attachments=(), replace_existing=True,
+        ))
+        self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [502])
+        await self.cog._handle_room_delete(1, 20, 501)
+        self.original.delete.assert_awaited_once()
+
+    async def test_missing_copy_confirmed_by_channel_cascades_without_repost(self):
+        error = FileNotFoundError("unknown message")
+        error.code = 10008
+        self.webhook.edit_message.side_effect = error
+        self.destination.fetch_message = AsyncMock(side_effect=error)
+        self.assertFalse(await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Updated", translated=False,
+            prepared_attachments=(), replace_existing=True,
+        ))
+        self.original.delete.assert_awaited_once()
+        self.webhook.send.assert_not_awaited()
+        self.store.mark_pending_room_deletion.assert_awaited_once_with(1, 10, 100, True)
+
+    async def test_webhook_notfound_delete_uses_channel_fallback(self):
+        self._linked_group()
+        error = FileNotFoundError("unknown message for this webhook")
+        error.code = 10008
+        self.webhook.delete_message.side_effect = error
+        await self.cog._handle_room_delete(1, 10, 100)
+        self.assertEqual(self.original.delete.await_count, 2)
+        self.store.finish_pending_room_deletion.assert_awaited_once_with(1, 10, 100)
+
+    async def test_refinement_defers_orphaned_webhook_repair_to_source_edit(self):
+        self.cog._room_versions[(1, 10, 100)] = 1
+        error = FileNotFoundError("webhook deleted")
+        error.code = 10015
+        self.webhook.edit_message.side_effect = error
+        self.destination.fetch_message = AsyncMock(return_value=SimpleNamespace(webhook_id=42))
+        result = SimpleNamespace(translated="Updated", source="en", target="ko", engine="google nmt")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(), version_key=(1, 10, 100), version=1,
+            metric="room_final_quality", pipeline_started=0,
+        )
+        self.store.mark_pending_room_edit.assert_awaited_once_with(1, 10, 100)
+        self.original.delete.assert_not_awaited()
+        self.webhook.send.assert_not_awaited()
