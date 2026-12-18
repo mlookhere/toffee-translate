@@ -13,6 +13,14 @@ class ContextMenuRegistrationTests(unittest.TestCase):
         self.assertIn('callback=self.translate_message_context', text)
 
 
+    def test_original_profile_context_menu_registration_and_cleanup(self):
+        root = Path(__file__).resolve().parents[1]
+        text = (root / "src" / "translator_bot" / "cogs" / "translation.py").read_text(encoding="utf-8")
+        self.assertIn('name="View Original Profile"', text)
+        self.assertIn('callback=self.view_original_profile', text)
+        self.assertIn('self.bot.tree.add_command(self.profile_context)', text)
+        self.assertIn('self.bot.tree.remove_command(self.profile_context.name', text)
+
     def test_admin_translation_room_context_menu_is_registered(self):
         root = Path(__file__).resolve().parents[1]
         text = (root / "src" / "translator_bot" / "cogs" / "admin.py").read_text(encoding="utf-8")
