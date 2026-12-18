@@ -126,6 +126,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_internal_deletes = TTLCache(100, 600)
         self.cog._room_locks = WeakValueDictionary()
         self.cog._room_recovery_lock = asyncio.Lock()
+        self.cog._room_delivery_locks = WeakValueDictionary()
         # The reply refresh is exercised separately; don't leave a sleeping task here.
         self.cog._spawn = lambda coroutine: coroutine.close()
         self.message = SimpleNamespace(
@@ -674,3 +675,43 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._retry_pending_room_edits = AsyncMock(side_effect=edits)
         await self.cog.on_resumed()
         self.assertEqual(steps, ["delete", "edit"])
+
+    async def test_edit_arriving_during_first_send_reuses_same_message_id(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        self.store.get_bridge_message_links_for_destination.return_value = []
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send(**kwargs):
+            entered.set()
+            await release.wait()
+            return SimpleNamespace(id=501)
+
+        async def map_links(*args):
+            self.store.get_bridge_message_links_for_destination.return_value = [
+                SimpleNamespace(translated_message_id=value) for value in args[-1]
+            ]
+
+        self.webhook.send.side_effect = send
+        self.store.replace_bridge_message_links.side_effect = map_links
+        original = asyncio.create_task(self.cog._safe_send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Old", translated=False,
+            prepared_attachments=(), version=1,
+        ))
+        await entered.wait()
+        self.cog._room_versions[key] = 2
+        updated = asyncio.create_task(self.cog._safe_send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="New", translated=False,
+            prepared_attachments=(), version=2, replace_existing=True,
+        ))
+        await asyncio.sleep(0)
+        self.webhook.edit_message.assert_not_awaited()
+        release.set()
+        self.assertFalse(await original)
+        self.assertTrue(await updated)
+        self.webhook.send.assert_awaited_once()
+        self.webhook.delete_message.assert_not_awaited()
+        self.webhook.edit_message.assert_awaited_once_with(
+            501, content="New", allowed_mentions=None, attachments=[],
+        )

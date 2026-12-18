@@ -57,6 +57,7 @@ class ListenerCog(commands.Cog):
         self._room_internal_deletes: TTLCache[tuple[int, int, int], bool] = TTLCache(50000, 600)
         self._room_locks: WeakValueDictionary[tuple[int, int, int], asyncio.Lock] = WeakValueDictionary()
         self._room_recovery_lock = asyncio.Lock()
+        self._room_delivery_locks: WeakValueDictionary[tuple[int, int, int, int], asyncio.Lock] = WeakValueDictionary()
 
     def _room_group_lock(self, key: tuple[int, int, int]) -> asyncio.Lock:
         lock = self._room_locks.get(key)
@@ -536,8 +537,11 @@ class ListenerCog(commands.Cog):
     ) -> bool:
         if not self.bot.guild_access_allowed(message.guild.id):
             return False
+        key = (message.guild.id, message.channel.id, message.id, destination_member.channel_id)
+        lock = self._room_delivery_locks.setdefault(key, asyncio.Lock())
         try:
-            return bool(await self._send_pretranslated_room_copy(message, room, destination_member, **kwargs))
+            async with lock:
+                return bool(await self._send_pretranslated_room_copy(message, room, destination_member, **kwargs))
         except TranslationError as exc:
             await self.bot.store.record_usage(message.guild.id, len(message.content or ""), error=True)
             log.warning(
@@ -797,13 +801,26 @@ class ListenerCog(commands.Cog):
                 )
             raise
 
+        retained = False
         async with self._room_group_lock(key):
-            current = self.bot.guild_access_allowed(key[0]) and self._room_delivery_current(key, version)
+            allowed = self.bot.guild_access_allowed(key[0])
+            current = allowed and self._room_delivery_current(key, version)
             if current and sent_ids:
                 await self.bot.store.replace_bridge_message_links(
                     *key, destination_member.channel_id, sent_ids,
                 )
-        if not current:
+            elif sent_ids and allowed and not self._room_deleted.get(key) and version is not None:
+                # An edit can arrive while the first webhook request is in flight.
+                # Keep its IDs for the newer generation to edit, rather than repost.
+                existing = await self.bot.store.get_bridge_message_links_for_destination(
+                    *key, destination_member.channel_id,
+                )
+                if not existing:
+                    await self.bot.store.replace_bridge_message_links(
+                        *key, destination_member.channel_id, sent_ids,
+                    )
+                    retained = True
+        if not current and not retained:
             failed = await self._delete_room_webhook_messages(webhook, key[0], destination_member.channel_id, sent_ids)
             if failed and self._room_deleted.get(key):
                 # A send can return after the deletion transaction already completed.
