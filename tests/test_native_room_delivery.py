@@ -48,9 +48,11 @@ def isolated_listener():
         "_handle_room_delete", "_delete_room_group", "_delete_room_webhook_messages",
         "_delete_all_room_copies", "_delete_bulk_room_copies",
         "_edit_existing_room_copy", "_after_room_copy_delivery", "_refresh_room_message",
-        "_delete_mapped_room_copies", "_retry_pending_room_deletions",
+        "_delete_mapped_room_copies", "_retry_pending_room_deletions", "on_raw_message_edit",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
+    for method in methods:
+        method.decorator_list = []
     isolated_class = ast.ClassDef(name="IsolatedListener", bases=[], keywords=[], body=methods, decorator_list=[])
     module = ast.fix_missing_locations(ast.Module(body=[isolated_class], type_ignores=[]))
     discord = SimpleNamespace(
@@ -81,6 +83,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store = SimpleNamespace(
             replace_bridge_message_links=AsyncMock(),
             record_usage=AsyncMock(),
+            get_guild=AsyncMock(return_value=SimpleNamespace(enabled=True)),
             get_bridge_origin_for_translated=AsyncMock(return_value=None),
             get_bridge_message_links=AsyncMock(return_value=[]),
             delete_bridge_message_links=AsyncMock(),
@@ -466,3 +469,31 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.mark_pending_room_deletion.assert_awaited_once_with(1, 10, 100, False)
         self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501])
         self.store.finish_pending_room_deletion.assert_not_awaited()
+
+    async def test_disabled_guild_does_not_refresh_existing_room_messages(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True))
+        self.store.get_guild.return_value = SimpleNamespace(enabled=False)
+        self.destination.fetch_message = AsyncMock()
+        await self.cog._refresh_room_message(1, 10, 100, version=2)
+        self.destination.fetch_message.assert_not_awaited()
+
+    async def test_webhook_edit_is_never_an_authoritative_input(self):
+        payload = SimpleNamespace(
+            guild_id=1, channel_id=20, message_id=501,
+            data={"content": "External edit", "webhook_id": "42"},
+        )
+        self.cog._refresh_room_message = AsyncMock()
+        await self.cog.on_raw_message_edit(payload)
+        self.cog._refresh_room_message.assert_not_awaited()
+        self.store.get_bridge_origin_for_translated.assert_not_awaited()
+
+    async def test_partial_webhook_edit_event_is_rejected_by_reverse_mapping(self):
+        payload = SimpleNamespace(guild_id=1, channel_id=20, message_id=501, data={"content": "External edit"})
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True))
+        self.store.get_bridge_origin_for_translated.return_value = SimpleNamespace(
+            origin_channel_id=10, origin_message_id=100,
+        )
+        self.cog._refresh_room_message = AsyncMock()
+        await self.cog.on_raw_message_edit(payload)
+        self.cog._refresh_room_message.assert_not_awaited()

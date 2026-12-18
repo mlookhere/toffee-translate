@@ -45,7 +45,7 @@ class ListenerCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._reaction_seen: TTLCache[tuple[int, str], bool] = TTLCache(3000, 600)
-        self._reaction_locks: dict[tuple[int, int, str], asyncio.Lock] = {}
+        self._reaction_locks: WeakValueDictionary[tuple[int, int, str], asyncio.Lock] = WeakValueDictionary()
         self._tasks: set[asyncio.Task] = set()
         # Recent original human messages only. This is RAM-only conversational
         # context for the local Qwen translator; nothing here is written to SQLite.
@@ -103,7 +103,7 @@ class ListenerCog(commands.Cog):
         # are intentionally not fanned out because they can create bot-to-bot loops.
         room = await self.bot.store.get_translation_room_for_channel(message.guild.id, message.channel.id)
         if room is not None:
-            if message.author.bot:
+            if not room.enabled or message.author.bot:
                 return
             user_settings = await self.bot.store.get_user(message.author.id)
             if user_settings.opt_out:
@@ -126,9 +126,10 @@ class ListenerCog(commands.Cog):
                     if self._room_deleted.get(key) or key in self._room_versions:
                         return
                     self._room_versions[key] = 1
-                    self._spawn(self._broadcast_room_message(
+                    if not self._spawn(self._broadcast_room_message(
                         message, room, members, context=context_snapshot, version=1,
-                    ))
+                    )):
+                        self._room_versions.pop(key, None)
                 else:
                     log.warning(
                         "Skipping translation-room message %s: content length %d exceeds MAX_TRANSLATION_CHARS",
@@ -180,7 +181,7 @@ class ListenerCog(commands.Cog):
         channels receive a readable original-language pending copy. Nothing cancels
         the underlying work: existing webhook messages converge in place afterward.
         """
-        if not self.bot.guild_access_allowed(message.guild.id):
+        if not room.enabled or not self.bot.guild_access_allowed(message.guild.id):
             return
         pipeline_started = time.perf_counter()
         version_key = (message.guild.id, message.channel.id, message.id)
@@ -1199,6 +1200,9 @@ class ListenerCog(commands.Cog):
             return
         if "content" not in payload.data and "attachments" not in payload.data:
             return
+        # Webhook copies are derived views, not independent author inputs.
+        # Even an external token-holder edit must never rewrite a human's original
+        # or be retranslated into the other rooms.
         if payload.data.get("webhook_id"):
             return
         key = (payload.guild_id, payload.channel_id, payload.message_id)
@@ -1223,6 +1227,8 @@ class ListenerCog(commands.Cog):
         try:
             room = await self.bot.store.get_translation_room_for_channel(guild_id, channel_id)
             if room is None or not room.enabled or not self._room_delivery_current(key, version):
+                return
+            if not (await self.bot.store.get_guild(guild_id)).enabled:
                 return
             if await self.bot.store.has_pending_room_deletion(*key):
                 return
@@ -1509,11 +1515,16 @@ class ListenerCog(commands.Cog):
         origin_channel_id, origin_message_id, part_index, links = resolved
         reaction_key = self.bot.app_emojis.reaction_key(payload.emoji)
         lock_key = (payload.guild_id, origin_message_id, reaction_key)
-        if len(self._reaction_locks) > 5000:
-            self._reaction_locks.clear()
         lock = self._reaction_locks.setdefault(lock_key, asyncio.Lock())
+        key = (payload.guild_id, origin_channel_id, origin_message_id)
 
         async with lock:
+            if self._room_deleted.get(key) or not self.bot.guild_access_allowed(payload.guild_id):
+                return
+            # Reload after acquiring the lock: edits may have changed the mapped parts.
+            links = await self.bot.store.get_bridge_message_links(*key)
+            if not links:
+                return
             targets = self._reaction_targets(origin_channel_id, origin_message_id, part_index, links)
             messages = await asyncio.gather(
                 *(self._fetch_room_reaction_message(channel_id, message_id) for channel_id, message_id in targets)
@@ -1526,7 +1537,7 @@ class ListenerCog(commands.Cog):
             any_human_reaction = any(human_count > 0 for _, human_count, _ in states)
             reaction_token = await self.bot.app_emojis.reaction_token(payload.emoji)
             bot_user = self.bot.user
-            if bot_user is None:
+            if bot_user is None or self._room_deleted.get(key) or not self.bot.guild_access_allowed(payload.guild_id):
                 return
 
             jobs = []
