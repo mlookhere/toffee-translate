@@ -48,6 +48,7 @@ def isolated_listener():
         "_handle_room_delete", "_delete_room_group", "_delete_room_webhook_messages",
         "_delete_all_room_copies", "_delete_bulk_room_copies",
         "_edit_existing_room_copy", "_after_room_copy_delivery", "_refresh_room_message",
+        "_delete_mapped_room_copies", "_retry_pending_room_deletions",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     isolated_class = ast.ClassDef(name="IsolatedListener", bases=[], keywords=[], body=methods, decorator_list=[])
@@ -83,6 +84,10 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             get_bridge_origin_for_translated=AsyncMock(return_value=None),
             get_bridge_message_links=AsyncMock(return_value=[]),
             delete_bridge_message_links=AsyncMock(),
+            mark_pending_room_deletion=AsyncMock(),
+            has_pending_room_deletion=AsyncMock(return_value=False),
+            list_pending_room_deletions=AsyncMock(return_value=[]),
+            finish_pending_room_deletion=AsyncMock(),
             get_bridge_message_links_for_destination=AsyncMock(
                 return_value=[SimpleNamespace(translated_message_id=501)]
             ),
@@ -90,6 +95,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.bot = SimpleNamespace(
             settings=SimpleNamespace(max_passive_jobs=8),
             get_channel=lambda channel_id: self.destination,
+            get_guild=lambda guild_id: object(),
             fetch_channel=AsyncMock(return_value=self.destination),
             bridge_webhooks=SimpleNamespace(ensure=AsyncMock(return_value=self.webhook)),
             store=self.store,
@@ -207,7 +213,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_versions[(1, 10, 100)] = 1
         await self.cog._handle_room_delete(1, 10, 100)
         self.assertEqual([call.args[0] for call in self.webhook.delete_message.await_args_list], [501, 502])
-        self.store.delete_bridge_message_links.assert_awaited_once_with(1, 10, 100)
+        self.store.finish_pending_room_deletion.assert_awaited_once_with(1, 10, 100)
         self.original.delete.assert_not_awaited()
         self.assertFalse(self.cog._room_delivery_current((1, 10, 100), 1))
 
@@ -219,7 +225,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.cog._handle_room_delete(1, 20, 501)
         self.webhook.delete_message.assert_awaited_once_with(502)
         self.original.delete.assert_awaited_once()
-        self.store.delete_bridge_message_links.assert_awaited_once_with(1, 10, 100)
+        self.store.finish_pending_room_deletion.assert_awaited_once_with(1, 10, 100)
 
     async def test_bridge_generated_delete_events_do_not_cascade(self):
         self._linked_group()
@@ -236,7 +242,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.cog._delete_bulk_room_copies(1, 20, [501, 503])
         self.original.delete.assert_awaited_once()
-        self.store.delete_bridge_message_links.assert_awaited_once()
+        self.store.finish_pending_room_deletion.assert_awaited_once()
 
     async def test_delete_during_webhook_send_cleans_late_delivery(self):
         async def send(**kwargs):
@@ -377,3 +383,71 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.message, room, [self.member], version=2, replace_existing=True,
         )
         self.webhook.delete_message.assert_not_awaited()
+
+    async def test_refinement_grows_to_multiple_parts_preserving_attachment_and_first_id(self):
+        self.cog._room_versions[(1, 10, 100)] = 1
+        self.webhook.send.return_value = SimpleNamespace(id=502)
+        result = SimpleNamespace(translated="x" * 2100, engine="google nmt", source="en", target="ko")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(), version_key=(1, 10, 100), version=1,
+            metric="room_final_quality", pipeline_started=0,
+        )
+        self.assertEqual(self.webhook.edit_message.await_args.args, (501,))
+        self.assertNotIn("attachments", self.webhook.edit_message.await_args.kwargs)
+        self.webhook.send.assert_awaited_once()
+        self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501, 502])
+
+    async def test_refinement_shrinks_multiple_parts_without_reposting(self):
+        self.cog._room_versions[(1, 10, 100)] = 1
+        self.store.get_bridge_message_links_for_destination.return_value = [
+            SimpleNamespace(translated_message_id=501), SimpleNamespace(translated_message_id=502),
+        ]
+        result = SimpleNamespace(translated="Short", engine="google nmt", source="en", target="ko")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(), version_key=(1, 10, 100), version=1,
+            metric="room_final_quality", pipeline_started=0,
+        )
+        self.webhook.edit_message.assert_awaited_once_with(501, content="Short", allowed_mentions=None)
+        self.webhook.delete_message.assert_awaited_once_with(502)
+        self.webhook.send.assert_not_awaited()
+        self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501])
+
+    async def test_permission_failure_keeps_group_pending_for_recovery(self):
+        self._linked_group()
+        self.store.get_bridge_origin_for_translated.return_value = SimpleNamespace(
+            origin_channel_id=10, origin_message_id=100
+        )
+        self.original.delete.side_effect = PermissionError("missing Manage Messages")
+        await self.cog._handle_room_delete(1, 20, 501)
+        self.store.mark_pending_room_deletion.assert_awaited_once_with(1, 10, 100, True)
+        self.store.finish_pending_room_deletion.assert_not_awaited()
+        self.store.delete_bridge_message_links.assert_not_awaited()
+        self.original.delete.side_effect = None
+        self.store.list_pending_room_deletions.return_value = [(1, 10, 100, True)]
+        await self.cog._retry_pending_room_deletions()
+        self.store.finish_pending_room_deletion.assert_awaited_once_with(1, 10, 100)
+
+    async def test_missing_webhook_uses_channel_delete_fallback(self):
+        self._linked_group()
+        self.bot.bridge_webhooks.ensure.side_effect = FileNotFoundError("webhook removed")
+        await self.cog._handle_room_delete(1, 10, 100)
+        self.assertEqual(self.original.delete.await_count, 2)
+        self.store.finish_pending_room_deletion.assert_awaited_once_with(1, 10, 100)
+
+    async def test_failed_copy_delete_retains_mappings(self):
+        self._linked_group()
+        self.webhook.delete_message.side_effect = PermissionError("webhook denied")
+        self.original.delete.side_effect = PermissionError("channel denied")
+        await self.cog._handle_room_delete(1, 10, 100)
+        self.store.mark_pending_room_deletion.assert_awaited_once_with(1, 10, 100, False)
+        self.store.finish_pending_room_deletion.assert_not_awaited()
+
+    async def test_pending_deletion_blocks_source_edit_after_restart(self):
+        self.cog._room_versions[(1, 10, 100)] = 2
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True))
+        self.store.has_pending_room_deletion.return_value = True
+        self.destination.fetch_message = AsyncMock()
+        await self.cog._refresh_room_message(1, 10, 100, version=2)
+        self.destination.fetch_message.assert_not_awaited()

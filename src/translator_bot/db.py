@@ -208,6 +208,14 @@ class LocalStore:
                     UNIQUE(guild_id, translated_message_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS pending_room_deletions (
+                    guild_id INTEGER NOT NULL,
+                    origin_channel_id INTEGER NOT NULL,
+                    origin_message_id INTEGER NOT NULL,
+                    delete_origin INTEGER NOT NULL,
+                    PRIMARY KEY (guild_id, origin_channel_id, origin_message_id)
+                );
+
                 CREATE INDEX IF NOT EXISTS bridge_message_links_origin_idx
                     ON bridge_message_links(guild_id, origin_channel_id, origin_message_id);
                 CREATE INDEX IF NOT EXISTS bridge_message_links_translated_idx
@@ -717,6 +725,45 @@ class LocalStore:
                 (guild_id, origin_channel_id, origin_message_id),
             )
 
+    def mark_pending_room_deletion_sync(
+        self, guild_id: int, origin_channel_id: int, origin_message_id: int, delete_origin: bool
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO pending_room_deletions VALUES(?,?,?,?)
+                ON CONFLICT(guild_id, origin_channel_id, origin_message_id)
+                DO UPDATE SET delete_origin=MAX(delete_origin, excluded.delete_origin)
+                """,
+                (guild_id, origin_channel_id, origin_message_id, int(delete_origin)),
+            )
+
+    def has_pending_room_deletion_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM pending_room_deletions WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                (guild_id, origin_channel_id, origin_message_id),
+            ).fetchone() is not None
+
+    def list_pending_room_deletions_sync(self) -> list[tuple[int, int, int, bool]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT guild_id, origin_channel_id, origin_message_id, delete_origin FROM pending_room_deletions"
+            ).fetchall()
+        return [(row[0], row[1], row[2], bool(row[3])) for row in rows]
+
+    def finish_pending_room_deletion_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> None:
+        key = (guild_id, origin_channel_id, origin_message_id)
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM bridge_message_links WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                key,
+            )
+            conn.execute(
+                "DELETE FROM pending_room_deletions WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                key,
+            )
+
     def delete_bridge_link_by_translated_sync(self, guild_id: int, translated_message_id: int) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -1000,6 +1047,26 @@ class StateStore:
     ) -> None:
         await asyncio.to_thread(
             self.local.delete_bridge_message_links_sync, guild_id, origin_channel_id, origin_message_id
+        )
+
+    async def mark_pending_room_deletion(
+        self, guild_id: int, origin_channel_id: int, origin_message_id: int, delete_origin: bool
+    ) -> None:
+        await asyncio.to_thread(
+            self.local.mark_pending_room_deletion_sync, guild_id, origin_channel_id, origin_message_id, delete_origin
+        )
+
+    async def has_pending_room_deletion(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
+        return await asyncio.to_thread(
+            self.local.has_pending_room_deletion_sync, guild_id, origin_channel_id, origin_message_id
+        )
+
+    async def list_pending_room_deletions(self) -> list[tuple[int, int, int, bool]]:
+        return await asyncio.to_thread(self.local.list_pending_room_deletions_sync)
+
+    async def finish_pending_room_deletion(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> None:
+        await asyncio.to_thread(
+            self.local.finish_pending_room_deletion_sync, guild_id, origin_channel_id, origin_message_id
         )
 
     async def delete_bridge_link_by_translated(self, guild_id: int, translated_message_id: int) -> None:

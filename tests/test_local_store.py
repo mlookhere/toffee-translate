@@ -93,6 +93,23 @@ class LocalStoreTests(unittest.TestCase):
             members = store.list_translation_room_channels_sync(room.room_id)
             self.assertEqual({m.channel_id: m.language for m in members}, {100: "en", 200: "ko", 300: "es"})
 
+    def test_pending_room_deletion_survives_restart_until_atomic_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            store.replace_bridge_message_links_sync(1, 10, 100, 20, [501])
+            store.mark_pending_room_deletion_sync(1, 10, 100, True)
+            store.mark_pending_room_deletion_sync(1, 10, 100, False)
+            reopened = LocalStore(path)
+            reopened.initialize_sync()
+            self.assertEqual(reopened.list_pending_room_deletions_sync(), [(1, 10, 100, True)])
+            self.assertTrue(reopened.has_pending_room_deletion_sync(1, 10, 100))
+            self.assertIsNotNone(reopened.get_bridge_origin_for_translated_sync(1, 501))
+            reopened.finish_pending_room_deletion_sync(1, 10, 100)
+            self.assertFalse(reopened.has_pending_room_deletion_sync(1, 10, 100))
+            self.assertEqual(reopened.get_bridge_message_links_sync(1, 10, 100), [])
+
 
 if __name__ == "__main__":
     unittest.main()

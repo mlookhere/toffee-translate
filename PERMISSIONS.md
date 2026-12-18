@@ -13,7 +13,7 @@ This document records effective permissions required by ToffeeTranslate. The [li
 | Embed Links | v1.8.1 baseline | Normal media and URL previews, manual translation |
 | Attach Files | v1.8.1 baseline | Mirror attachments |
 | Manage Webhooks | v1.8.1 baseline | Create/reuse native-looking room webhooks |
-| **Manage Messages** | **PR #11 / issue #3, upcoming release** | Delete a human-authored original when a linked copy is deleted |
+| **Manage Messages** | **PR #11 / issue #3, upcoming release** | Delete a human-authored original when a linked copy is deleted; recover orphaned webhook copies via channel deletion |
 
 ## Installation and configuration
 
@@ -35,3 +35,5 @@ This document records effective permissions required by ToffeeTranslate. The [li
 - [ ] Record any permission failures and recheck before enabling production rooms.
 
 The new Manage Messages grant is pending until PR #11 is merged and deployed. Existing installed servers may require a manual role/channel-permission update; changing an invite URL does not automatically change current server grants.
+
+If deletion fails because a permission is missing, restore the grant and restart/reconnect the bot. Pending group deletions remain in SQLite until all members are confirmed deleted. No additional permission beyond the ledger is needed for recovery.

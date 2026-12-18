@@ -13,6 +13,7 @@
 - [ ] Every room channel grants View Channel, Send Messages, Read Message History, Add Reactions, Embed Links, Attach Files, Manage Webhooks, Manage Messages.
 - [ ] Review [PERMISSIONS.md](PERMISSIONS.md) and verify effective channel/category overrides in every linked room.
 - [ ] Test deletion from a translated copy with Manage Messages granted.
+- [ ] In an isolated test room, remove Manage Messages, trigger reverse deletion, restore the grant and restart; confirm pending deletion recovery.
 
 ## Google Cloud Translation (recommended)
 

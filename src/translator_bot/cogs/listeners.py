@@ -487,8 +487,6 @@ class ListenerCog(commands.Cog):
                 rendered = f"{rendered}\n{suffix}".strip() if rendered else suffix
 
             chunks = room_chunks(rendered, reply_preview, BRIDGE_CONTENT_LIMIT)
-            if len(chunks) != 1:
-                continue
             destination = self.bot.get_channel(destination_member.channel_id)
             if destination is None:
                 try:
@@ -497,18 +495,16 @@ class ListenerCog(commands.Cog):
                     continue
             try:
                 webhook = await self.bot.bridge_webhooks.ensure(destination)
-                async with self._room_group_lock(version_key):
-                    links = await self.bot.store.get_bridge_message_links_for_destination(
-                        *version_key, destination_member.channel_id,
-                    )
-                    if len(links) != 1:
-                        continue
-                    if not self.bot.guild_access_allowed(message.guild.id) or not self._room_delivery_current(version_key, version):
-                        return
-                    await webhook.edit_message(
-                        links[0].translated_message_id,
-                        content=chunks[0] or None,
-                        allowed_mentions=discord.AllowedMentions.none(),
+                username = (getattr(message.author, "display_name", None) or message.author.name or "Discord user")[:80]
+                avatar = getattr(getattr(message.author, "display_avatar", None), "url", None)
+                ids = await self._edit_existing_room_copy(
+                    version_key, destination_member.channel_id, webhook, chunks, None,
+                    username=username, avatar=avatar, version=version,
+                )
+                if ids and self._room_delivery_current(version_key, version):
+                    await self._after_room_copy_delivery(
+                        message, destination_member.channel_id, ids, reply_preview,
+                        translated=False, version=version,
                     )
                     edited += 1
             except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
@@ -813,7 +809,7 @@ class ListenerCog(commands.Cog):
 
     async def _edit_existing_room_copy(
         self, key: tuple[int, int, int], destination_channel_id: int, webhook,
-        chunks: list[str], files: list[discord.File], *, username: str, avatar,
+        chunks: list[str], files: list[discord.File] | None, *, username: str, avatar,
         version: int | None,
     ) -> list[int] | None:
         """Reuse existing message IDs; only add/remove parts when the chunk count changes."""
@@ -833,7 +829,7 @@ class ListenerCog(commands.Cog):
                         break
                     kwargs = {"content": piece or None, "allowed_mentions": discord.AllowedMentions.none()}
                     if index < len(ids):
-                        if index == 0:
+                        if index == 0 and files is not None:
                             kwargs["attachments"] = files
                         await webhook.edit_message(ids[index], **kwargs)
                     else:
@@ -1218,6 +1214,8 @@ class ListenerCog(commands.Cog):
             room = await self.bot.store.get_translation_room_for_channel(guild_id, channel_id)
             if room is None or not room.enabled or not self._room_delivery_current(key, version):
                 return
+            if await self.bot.store.has_pending_room_deletion(*key):
+                return
             channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
             if not hasattr(channel, "fetch_message"):
                 return
@@ -1264,24 +1262,48 @@ class ListenerCog(commands.Cog):
             await self._delete_room_group(origin, trigger_id=message_id, delete_origin=True)
 
     async def _delete_room_group(
-        self, key: tuple[int, int, int], *, trigger_id: int, delete_origin: bool, marked: bool = False,
+        self, key: tuple[int, int, int], *, trigger_id: int | None, delete_origin: bool, marked: bool = False,
     ) -> None:
-        if not marked:
-            if self._room_deleted.get(key):
+        if not marked and self._room_deleted.get(key):
+            return
+        self._room_deleted.set(key, True)
+        self._room_versions.pop(key, None)
+        async with self._room_group_lock(key):
+            links = await self.bot.store.get_bridge_message_links(*key)
+            if not links and not delete_origin and not await self.bot.store.has_pending_room_deletion(*key):
                 return
-            self._room_deleted.set(key, True)
-            self._room_versions.pop(key, None)
-        await self._delete_all_room_copies(*key, delete_links=True, exclude_id=trigger_id)
-        if delete_origin:
-            guild_id, channel_id, message_id = key
-            try:
-                channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
-                await channel.get_partial_message(message_id).delete()
-            except discord.NotFound:
-                pass
-            except (discord.Forbidden, discord.HTTPException, AttributeError) as exc:
-                log.warning("Could not delete linked original %s in channel %s (Manage Messages required): %s",
-                            message_id, channel_id, exc)
+            # Persist the deletion intent before Discord requests. Keep mappings until
+            # every member has been deleted or confirmed absent, even across restarts.
+            await self.bot.store.mark_pending_room_deletion(*key, delete_origin)
+            copies_deleted = await self._delete_mapped_room_copies(key[0], links, exclude_id=trigger_id)
+            origin_deleted = True
+            if delete_origin:
+                guild_id, channel_id, message_id = key
+                try:
+                    channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+                    await channel.get_partial_message(message_id).delete()
+                except discord.NotFound:
+                    pass
+                except (discord.Forbidden, discord.HTTPException, AttributeError) as exc:
+                    origin_deleted = False
+                    log.warning("Could not delete linked original %s in channel %s (Manage Messages required): %s",
+                                message_id, channel_id, exc)
+            if copies_deleted and origin_deleted:
+                await self.bot.store.finish_pending_room_deletion(*key)
+            else:
+                log.warning("Room deletion remains pending for %s; restore permissions and reconnect/restart to retry", key)
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        await self._retry_pending_room_deletions()
+
+    async def _retry_pending_room_deletions(self) -> None:
+        for guild_id, channel_id, message_id, delete_origin in await self.bot.store.list_pending_room_deletions():
+            if self.bot.get_guild(guild_id) is None:
+                continue
+            await self._delete_room_group(
+                (guild_id, channel_id, message_id), trigger_id=None, delete_origin=delete_origin, marked=True,
+            )
 
     async def _delete_room_webhook_messages(self, webhook, guild_id: int, channel_id: int, message_ids) -> list[int]:
         failed = []
@@ -1290,13 +1312,55 @@ class ListenerCog(commands.Cog):
             self._room_internal_deletes.set(key, True)
             try:
                 await webhook.delete_message(message_id)
-            except discord.NotFound:
-                pass
+            except discord.NotFound as exc:
+                if getattr(exc, "code", None) == 10015:  # Unknown Webhook is not proof the message is gone.
+                    self._room_internal_deletes.pop(key)
+                    failed.append(message_id)
             except (discord.Forbidden, discord.HTTPException) as exc:
                 self._room_internal_deletes.pop(key)
                 failed.append(message_id)
                 log.warning("Could not delete room copy %s: %s", message_id, exc)
         return failed
+
+    async def _delete_mapped_room_copies(self, guild_id: int, links, *, exclude_id: int | None = None) -> bool:
+        grouped: dict[int, list[int]] = defaultdict(list)
+        for link in links:
+            if link.translated_message_id != exclude_id:
+                grouped[link.destination_channel_id].append(link.translated_message_id)
+
+        complete = True
+        for destination_channel_id, translated_ids in grouped.items():
+            try:
+                channel = self.bot.get_channel(destination_channel_id) or await self.bot.fetch_channel(
+                    destination_channel_id
+                )
+            except discord.NotFound:
+                continue  # The destination channel itself is gone.
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                log.warning("Could not access room channel %s: %s", destination_channel_id, exc)
+                complete = False
+                continue
+            try:
+                webhook = await self.bot.bridge_webhooks.ensure(channel)
+                failed = await self._delete_room_webhook_messages(webhook, guild_id, destination_channel_id, translated_ids)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, RuntimeError) as exc:
+                log.warning("Could not access room webhook in channel %s: %s", destination_channel_id, exc)
+                failed = translated_ids
+            # A deleted or inaccessible webhook may leave its messages behind. The bot
+            # can still delete them through the channel with Manage Messages.
+            for message_id in failed:
+                key = (guild_id, destination_channel_id, message_id)
+                self._room_internal_deletes.set(key, True)
+                try:
+                    await channel.get_partial_message(message_id).delete()
+                except discord.NotFound:
+                    pass
+                except (discord.Forbidden, discord.HTTPException, AttributeError) as exc:
+                    self._room_internal_deletes.pop(key)
+                    complete = False
+                    log.warning("Could not delete linked copy %s in channel %s: %s",
+                                message_id, destination_channel_id, exc)
+        return complete
 
     async def _delete_all_room_copies(
         self,
@@ -1310,24 +1374,9 @@ class ListenerCog(commands.Cog):
         key = (guild_id, origin_channel_id, origin_message_id)
         async with self._room_group_lock(key):
             links = await self.bot.store.get_bridge_message_links(*key)
-            grouped: dict[int, list[int]] = defaultdict(list)
-            for link in links:
-                if link.translated_message_id != exclude_id:
-                    grouped[link.destination_channel_id].append(link.translated_message_id)
-
-            for destination_channel_id, translated_ids in grouped.items():
-                try:
-                    channel = self.bot.get_channel(destination_channel_id) or await self.bot.fetch_channel(
-                        destination_channel_id
-                    )
-                    webhook = await self.bot.bridge_webhooks.ensure(channel)
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException, RuntimeError) as exc:
-                    log.warning("Could not access room copies in channel %s: %s", destination_channel_id, exc)
-                    continue
-                await self._delete_room_webhook_messages(webhook, guild_id, destination_channel_id, translated_ids)
-
-            if delete_links and links:
-                await self.bot.store.delete_bridge_message_links(*key)
+            if await self._delete_mapped_room_copies(guild_id, links, exclude_id=exclude_id):
+                if delete_links and links:
+                    await self.bot.store.delete_bridge_message_links(*key)
 
     # -------------------------------------------------------------------------
     # Legacy same-channel passive translation
