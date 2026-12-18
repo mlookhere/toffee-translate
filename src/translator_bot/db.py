@@ -1,0 +1,1082 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Iterator
+
+from .cache import TTLCache
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class GuildSettings:
+    guild_id: int
+    enabled: bool = True
+    default_target: str = "en"
+    reaction_enabled: bool = True
+
+
+@dataclass(slots=True)
+class ChannelRule:
+    guild_id: int
+    channel_id: int
+    enabled: bool = True
+    target_languages: tuple[str, ...] = ("en",)
+    source_language: str | None = None
+    translate_bots: bool = False
+    reply_mode: str = "reply"  # reply | channel
+
+
+@dataclass(slots=True)
+class UserSettings:
+    user_id: int
+    preferred_language: str = "discord"
+    opt_out: bool = False
+
+
+@dataclass(slots=True)
+class TranslationRoom:
+    room_id: int
+    guild_id: int
+    primary_channel_id: int
+    primary_language: str = "en"
+    enabled: bool = True
+    created_by: int | None = None
+
+
+@dataclass(slots=True)
+class TranslationRoomChannel:
+    room_id: int
+    guild_id: int
+    channel_id: int
+    language: str
+    is_primary: bool = False
+    enabled: bool = True
+
+
+@dataclass(slots=True)
+class BridgeWebhook:
+    guild_id: int
+    channel_id: int
+    webhook_id: int
+    webhook_token: str
+
+
+@dataclass(slots=True)
+class BridgeMessageLink:
+    guild_id: int
+    origin_channel_id: int
+    origin_message_id: int
+    destination_channel_id: int
+    part_index: int
+    translated_message_id: int
+
+
+class LocalStore:
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path, timeout=10)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def initialize_sync(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS developer_guild_controls (
+                    guild_id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL CHECK(status IN ('paused', 'banned')),
+                    reason TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS developer_audit (
+                    audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    actor_id INTEGER NOT NULL,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS developer_audit_guild_idx
+                    ON developer_audit(guild_id, audit_id DESC);
+
+                CREATE TABLE IF NOT EXISTS guild_settings (
+                    guild_id INTEGER PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    default_target TEXT NOT NULL DEFAULT 'en',
+                    reaction_enabled INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS channel_rules (
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    target_languages TEXT NOT NULL,
+                    source_language TEXT,
+                    translate_bots INTEGER NOT NULL DEFAULT 0,
+                    reply_mode TEXT NOT NULL DEFAULT 'reply',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, channel_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_settings (
+                    user_id INTEGER PRIMARY KEY,
+                    preferred_language TEXT NOT NULL DEFAULT 'discord',
+                    opt_out INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS usage_daily (
+                    day TEXT NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    translations INTEGER NOT NULL DEFAULT 0,
+                    characters INTEGER NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (day, guild_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS translation_rooms (
+                    room_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    primary_channel_id INTEGER NOT NULL,
+                    primary_language TEXT NOT NULL DEFAULT 'en',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_by INTEGER,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(guild_id, primary_channel_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS translation_room_channels (
+                    room_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    language TEXT NOT NULL,
+                    is_primary INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, channel_id),
+                    UNIQUE(room_id, channel_id),
+                    FOREIGN KEY(room_id) REFERENCES translation_rooms(room_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS translation_room_channels_room_idx
+                    ON translation_room_channels(room_id, channel_id);
+
+                CREATE TABLE IF NOT EXISTS bridge_webhooks (
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    webhook_id INTEGER NOT NULL,
+                    webhook_token TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, channel_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS bridge_message_links (
+                    guild_id INTEGER NOT NULL,
+                    origin_channel_id INTEGER NOT NULL,
+                    origin_message_id INTEGER NOT NULL,
+                    destination_channel_id INTEGER NOT NULL,
+                    part_index INTEGER NOT NULL,
+                    translated_message_id INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (
+                        guild_id, origin_channel_id, origin_message_id,
+                        destination_channel_id, part_index
+                    ),
+                    UNIQUE(guild_id, translated_message_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS bridge_message_links_origin_idx
+                    ON bridge_message_links(guild_id, origin_channel_id, origin_message_id);
+                CREATE INDEX IF NOT EXISTS bridge_message_links_translated_idx
+                    ON bridge_message_links(guild_id, translated_message_id);
+                """
+            )
+            self._migrate_legacy_channel_mirrors(conn)
+
+    def _migrate_legacy_channel_mirrors(self, conn: sqlite3.Connection) -> None:
+        """Convert v1.2.x one-way mirrors into bidirectional translation rooms.
+
+        The old source channel becomes the English primary channel. Each old
+        destination becomes a room member using its configured target language.
+        The migration is idempotent and intentionally leaves the legacy tables
+        untouched so users can roll back if needed.
+        """
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_mirrors'"
+        ).fetchone()
+        if not exists:
+            return
+        rows = conn.execute(
+            """
+            SELECT guild_id, source_channel_id, destination_channel_id,
+                   target_language, enabled, created_by
+            FROM channel_mirrors
+            ORDER BY guild_id, source_channel_id, destination_channel_id
+            """
+        ).fetchall()
+        if not rows:
+            return
+
+        migrated = 0
+        for row in rows:
+            guild_id = int(row["guild_id"])
+            source_id = int(row["source_channel_id"])
+            destination_id = int(row["destination_channel_id"])
+            existing_source = conn.execute(
+                "SELECT room_id FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                (guild_id, source_id),
+            ).fetchone()
+            if existing_source:
+                room_id = int(existing_source["room_id"])
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO translation_rooms(
+                        guild_id, primary_channel_id, primary_language, enabled, created_by, updated_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (
+                        guild_id,
+                        source_id,
+                        "en",
+                        int(bool(row["enabled"])),
+                        int(row["created_by"]) if row["created_by"] is not None else None,
+                        _now(),
+                    ),
+                )
+                room_id = int(cur.lastrowid)
+                conn.execute(
+                    """
+                    INSERT INTO translation_room_channels(
+                        room_id, guild_id, channel_id, language, is_primary, enabled, updated_at
+                    ) VALUES(?,?,?,?,1,1,?)
+                    """,
+                    (room_id, guild_id, source_id, "en", _now()),
+                )
+
+            existing_dest = conn.execute(
+                "SELECT room_id FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                (guild_id, destination_id),
+            ).fetchone()
+            if existing_dest:
+                if int(existing_dest["room_id"]) == room_id:
+                    conn.execute(
+                        """
+                        UPDATE translation_room_channels
+                        SET language=?, enabled=?, updated_at=?
+                        WHERE guild_id=? AND channel_id=?
+                        """,
+                        (
+                            str(row["target_language"] or "en"),
+                            int(bool(row["enabled"])),
+                            _now(),
+                            guild_id,
+                            destination_id,
+                        ),
+                    )
+                continue
+
+            conn.execute(
+                """
+                INSERT INTO translation_room_channels(
+                    room_id, guild_id, channel_id, language, is_primary, enabled, updated_at
+                ) VALUES(?,?,?,?,0,?,?)
+                """,
+                (
+                    room_id,
+                    guild_id,
+                    destination_id,
+                    str(row["target_language"] or "en"),
+                    int(bool(row["enabled"])),
+                    _now(),
+                ),
+            )
+            migrated += 1
+
+        if migrated:
+            log.info("Migrated %d legacy channel mirror(s) into local translation rooms", migrated)
+
+    async def initialize(self) -> None:
+        await asyncio.to_thread(self.initialize_sync)
+
+    # ---- Guild/user/passive rules -------------------------------------------------
+
+    def get_guild_sync(self, guild_id: int) -> GuildSettings | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM guild_settings WHERE guild_id=?", (guild_id,)).fetchone()
+        if not row:
+            return None
+        return GuildSettings(
+            guild_id=int(row["guild_id"]),
+            enabled=bool(row["enabled"]),
+            default_target=str(row["default_target"]),
+            reaction_enabled=bool(row["reaction_enabled"]),
+        )
+
+    def upsert_guild_sync(self, value: GuildSettings) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO guild_settings(guild_id, enabled, default_target, reaction_enabled, updated_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    enabled=excluded.enabled,
+                    default_target=excluded.default_target,
+                    reaction_enabled=excluded.reaction_enabled,
+                    updated_at=excluded.updated_at
+                """,
+                (value.guild_id, int(value.enabled), value.default_target, int(value.reaction_enabled), _now()),
+            )
+
+    def get_user_sync(self, user_id: int) -> UserSettings | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM user_settings WHERE user_id=?", (user_id,)).fetchone()
+        if not row:
+            return None
+        return UserSettings(
+            user_id=int(row["user_id"]),
+            preferred_language=str(row["preferred_language"]),
+            opt_out=bool(row["opt_out"]),
+        )
+
+    def upsert_user_sync(self, value: UserSettings) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_settings(user_id, preferred_language, opt_out, updated_at)
+                VALUES(?,?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    preferred_language=excluded.preferred_language,
+                    opt_out=excluded.opt_out,
+                    updated_at=excluded.updated_at
+                """,
+                (value.user_id, value.preferred_language, int(value.opt_out), _now()),
+            )
+
+    def get_channel_rule_sync(self, guild_id: int, channel_id: int) -> ChannelRule | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM channel_rules WHERE guild_id=? AND channel_id=?",
+                (guild_id, channel_id),
+            ).fetchone()
+        return _channel_from_sqlite(row) if row else None
+
+    def list_channel_rules_sync(self, guild_id: int) -> list[ChannelRule]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM channel_rules WHERE guild_id=? ORDER BY channel_id", (guild_id,)
+            ).fetchall()
+        return [_channel_from_sqlite(row) for row in rows]
+
+    def upsert_channel_rule_sync(self, value: ChannelRule) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO channel_rules(
+                    guild_id, channel_id, enabled, target_languages, source_language,
+                    translate_bots, reply_mode, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    enabled=excluded.enabled,
+                    target_languages=excluded.target_languages,
+                    source_language=excluded.source_language,
+                    translate_bots=excluded.translate_bots,
+                    reply_mode=excluded.reply_mode,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    value.guild_id,
+                    value.channel_id,
+                    int(value.enabled),
+                    json.dumps(list(value.target_languages)),
+                    value.source_language,
+                    int(value.translate_bots),
+                    value.reply_mode,
+                    _now(),
+                ),
+            )
+
+    def delete_channel_rule_sync(self, guild_id: int, channel_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM channel_rules WHERE guild_id=? AND channel_id=?", (guild_id, channel_id))
+
+    # ---- Translation rooms ---------------------------------------------------------
+
+    def link_translation_channel_sync(
+        self,
+        guild_id: int,
+        source_channel_id: int,
+        destination_channel_id: int,
+        destination_language: str,
+        created_by: int | None,
+        primary_language: str = "en",
+    ) -> TranslationRoom:
+        if source_channel_id == destination_channel_id:
+            raise ValueError("Source and destination channels must be different.")
+
+        with self._connect() as conn:
+            source_membership = conn.execute(
+                "SELECT * FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                (guild_id, source_channel_id),
+            ).fetchone()
+            destination_membership = conn.execute(
+                "SELECT * FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                (guild_id, destination_channel_id),
+            ).fetchone()
+
+            if source_membership:
+                room_id = int(source_membership["room_id"])
+            else:
+                if destination_membership:
+                    raise ValueError("The destination channel already belongs to another translation room.")
+                cur = conn.execute(
+                    """
+                    INSERT INTO translation_rooms(
+                        guild_id, primary_channel_id, primary_language, enabled, created_by, updated_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """,
+                    (guild_id, source_channel_id, primary_language, 1, created_by, _now()),
+                )
+                room_id = int(cur.lastrowid)
+                conn.execute(
+                    """
+                    INSERT INTO translation_room_channels(
+                        room_id, guild_id, channel_id, language, is_primary, enabled, updated_at
+                    ) VALUES(?,?,?,?,1,1,?)
+                    """,
+                    (room_id, guild_id, source_channel_id, primary_language, _now()),
+                )
+
+            if destination_membership and int(destination_membership["room_id"]) != room_id:
+                raise ValueError("The destination channel already belongs to another translation room.")
+            if destination_membership and bool(destination_membership["is_primary"]):
+                raise ValueError("The English primary channel cannot be re-added as a translated destination.")
+
+            conn.execute(
+                """
+                INSERT INTO translation_room_channels(
+                    room_id, guild_id, channel_id, language, is_primary, enabled, updated_at
+                ) VALUES(?,?,?,?,0,1,?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    language=excluded.language,
+                    enabled=1,
+                    updated_at=excluded.updated_at
+                """,
+                (room_id, guild_id, destination_channel_id, destination_language, _now()),
+            )
+            row = conn.execute("SELECT * FROM translation_rooms WHERE room_id=?", (room_id,)).fetchone()
+        assert row is not None
+        return _room_from_sqlite(row)
+
+    def get_translation_room_for_channel_sync(self, guild_id: int, channel_id: int) -> TranslationRoom | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT r.* FROM translation_rooms r
+                JOIN translation_room_channels c ON c.room_id=r.room_id
+                WHERE c.guild_id=? AND c.channel_id=? AND c.enabled=1
+                LIMIT 1
+                """,
+                (guild_id, channel_id),
+            ).fetchone()
+        return _room_from_sqlite(row) if row else None
+
+    def get_translation_room_sync(self, room_id: int) -> TranslationRoom | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM translation_rooms WHERE room_id=?", (room_id,)).fetchone()
+        return _room_from_sqlite(row) if row else None
+
+    def list_translation_room_channels_sync(self, room_id: int) -> list[TranslationRoomChannel]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM translation_room_channels
+                WHERE room_id=? AND enabled=1
+                ORDER BY is_primary DESC, channel_id
+                """,
+                (room_id,),
+            ).fetchall()
+        return [_room_channel_from_sqlite(row) for row in rows]
+
+    def list_translation_rooms_sync(self, guild_id: int) -> list[tuple[TranslationRoom, list[TranslationRoomChannel]]]:
+        with self._connect() as conn:
+            room_rows = conn.execute(
+                "SELECT * FROM translation_rooms WHERE guild_id=? ORDER BY room_id", (guild_id,)
+            ).fetchall()
+            result: list[tuple[TranslationRoom, list[TranslationRoomChannel]]] = []
+            for room_row in room_rows:
+                room = _room_from_sqlite(room_row)
+                channel_rows = conn.execute(
+                    """
+                    SELECT * FROM translation_room_channels
+                    WHERE room_id=? AND enabled=1
+                    ORDER BY is_primary DESC, channel_id
+                    """,
+                    (room.room_id,),
+                ).fetchall()
+                result.append((room, [_room_channel_from_sqlite(row) for row in channel_rows]))
+        return result
+
+    def set_translation_room_channel_language_sync(self, guild_id: int, channel_id: int, language: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT is_primary FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                (guild_id, channel_id),
+            ).fetchone()
+            if not row:
+                return False
+            if bool(row["is_primary"]):
+                language = "en"
+            conn.execute(
+                """
+                UPDATE translation_room_channels SET language=?, updated_at=?
+                WHERE guild_id=? AND channel_id=?
+                """,
+                (language, _now(), guild_id, channel_id),
+            )
+            return True
+
+    def remove_translation_room_channel_sync(self, guild_id: int, channel_id: int) -> str:
+        """Remove a satellite channel; return 'removed', 'primary', or 'missing'."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT room_id, is_primary FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                (guild_id, channel_id),
+            ).fetchone()
+            if not row:
+                return "missing"
+            if bool(row["is_primary"]):
+                return "primary"
+            room_id = int(row["room_id"])
+            conn.execute(
+                "DELETE FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                (guild_id, channel_id),
+            )
+            count = conn.execute(
+                "SELECT COUNT(*) AS n FROM translation_room_channels WHERE room_id=?", (room_id,)
+            ).fetchone()
+            if count and int(count["n"]) <= 1:
+                conn.execute("DELETE FROM translation_rooms WHERE room_id=?", (room_id,))
+            return "removed"
+
+    def delete_translation_room_for_channel_sync(self, guild_id: int, channel_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT room_id FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                (guild_id, channel_id),
+            ).fetchone()
+            if not row:
+                return False
+            room_id = int(row["room_id"])
+            conn.execute("DELETE FROM translation_rooms WHERE room_id=?", (room_id,))
+            return True
+
+    # ---- Webhook credentials -------------------------------------------------------
+
+    def get_bridge_webhook_sync(self, guild_id: int, channel_id: int) -> BridgeWebhook | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM bridge_webhooks WHERE guild_id=? AND channel_id=?",
+                (guild_id, channel_id),
+            ).fetchone()
+        return _webhook_from_sqlite(row) if row else None
+
+    def upsert_bridge_webhook_sync(self, value: BridgeWebhook) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO bridge_webhooks(guild_id, channel_id, webhook_id, webhook_token, updated_at)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    webhook_id=excluded.webhook_id,
+                    webhook_token=excluded.webhook_token,
+                    updated_at=excluded.updated_at
+                """,
+                (value.guild_id, value.channel_id, value.webhook_id, value.webhook_token, _now()),
+            )
+
+    def delete_bridge_webhook_sync(self, guild_id: int, channel_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM bridge_webhooks WHERE guild_id=? AND channel_id=?", (guild_id, channel_id))
+
+    # ---- Mirrored message identity/linking ----------------------------------------
+
+    def replace_bridge_message_links_sync(
+        self,
+        guild_id: int,
+        origin_channel_id: int,
+        origin_message_id: int,
+        destination_channel_id: int,
+        translated_message_ids: list[int],
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM bridge_message_links
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+                """,
+                (guild_id, origin_channel_id, origin_message_id, destination_channel_id),
+            )
+            for index, translated_message_id in enumerate(translated_message_ids):
+                conn.execute(
+                    """
+                    INSERT INTO bridge_message_links(
+                        guild_id, origin_channel_id, origin_message_id, destination_channel_id,
+                        part_index, translated_message_id, updated_at
+                    ) VALUES(?,?,?,?,?,?,?)
+                    """,
+                    (
+                        guild_id,
+                        origin_channel_id,
+                        origin_message_id,
+                        destination_channel_id,
+                        index,
+                        translated_message_id,
+                        _now(),
+                    ),
+                )
+
+    def get_bridge_message_links_sync(
+        self, guild_id: int, origin_channel_id: int, origin_message_id: int
+    ) -> list[BridgeMessageLink]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM bridge_message_links
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?
+                ORDER BY destination_channel_id, part_index
+                """,
+                (guild_id, origin_channel_id, origin_message_id),
+            ).fetchall()
+        return [_bridge_link_from_sqlite(row) for row in rows]
+
+    def get_bridge_message_links_for_destination_sync(
+        self,
+        guild_id: int,
+        origin_channel_id: int,
+        origin_message_id: int,
+        destination_channel_id: int,
+    ) -> list[BridgeMessageLink]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM bridge_message_links
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+                ORDER BY part_index
+                """,
+                (guild_id, origin_channel_id, origin_message_id, destination_channel_id),
+            ).fetchall()
+        return [_bridge_link_from_sqlite(row) for row in rows]
+
+    def get_bridge_origin_for_translated_sync(
+        self, guild_id: int, translated_message_id: int
+    ) -> BridgeMessageLink | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM bridge_message_links
+                WHERE guild_id=? AND translated_message_id=?
+                LIMIT 1
+                """,
+                (guild_id, translated_message_id),
+            ).fetchone()
+        return _bridge_link_from_sqlite(row) if row else None
+
+    def delete_bridge_message_links_sync(
+        self, guild_id: int, origin_channel_id: int, origin_message_id: int
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM bridge_message_links
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?
+                """,
+                (guild_id, origin_channel_id, origin_message_id),
+            )
+
+    def delete_bridge_link_by_translated_sync(self, guild_id: int, translated_message_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM bridge_message_links WHERE guild_id=? AND translated_message_id=?",
+                (guild_id, translated_message_id),
+            )
+
+    # ---- Usage --------------------------------------------------------------------
+
+    def record_usage_sync(self, guild_id: int, translations: int, characters: int, errors: int) -> None:
+        day = datetime.now(UTC).date().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO usage_daily(day, guild_id, translations, characters, errors, updated_at)
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(day, guild_id) DO UPDATE SET
+                    translations=translations + excluded.translations,
+                    characters=characters + excluded.characters,
+                    errors=errors + excluded.errors,
+                    updated_at=excluded.updated_at
+                """,
+                (day, guild_id, translations, characters, errors, _now()),
+            )
+
+    # ---- Developer access (independent of guild administrator settings) ---------
+
+    def list_developer_controls_sync(self) -> dict[int, str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT guild_id, status FROM developer_guild_controls").fetchall()
+        return {int(row["guild_id"]): str(row["status"]) for row in rows}
+
+    def set_developer_control_sync(
+        self, guild_id: int, status: str, actor_id: int, reason: str = ""
+    ) -> None:
+        if status not in {"active", "paused", "banned"}:
+            raise ValueError("Invalid developer guild status")
+        with self._connect() as conn:
+            if status == "active":
+                conn.execute("DELETE FROM developer_guild_controls WHERE guild_id=?", (guild_id,))
+            else:
+                conn.execute(
+                    """INSERT INTO developer_guild_controls(guild_id, status, reason, updated_at)
+                    VALUES(?,?,?,?) ON CONFLICT(guild_id) DO UPDATE SET
+                    status=excluded.status, reason=excluded.reason, updated_at=excluded.updated_at""",
+                    (guild_id, status, reason[:500], _now()),
+                )
+            conn.execute(
+                "INSERT INTO developer_audit(guild_id, actor_id, action, reason, created_at) VALUES(?,?,?,?,?)",
+                (guild_id, actor_id, status, reason[:500], _now()),
+            )
+
+    def record_developer_action_sync(
+        self, guild_id: int, actor_id: int, action: str, reason: str = ""
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO developer_audit(guild_id, actor_id, action, reason, created_at) VALUES(?,?,?,?,?)",
+                (guild_id, actor_id, action, reason[:500], _now()),
+            )
+
+    def list_developer_audit_sync(self, guild_id: int, limit: int = 10) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT actor_id, action, reason, created_at FROM developer_audit
+                WHERE guild_id=? ORDER BY audit_id DESC LIMIT ?""",
+                (guild_id, max(1, min(limit, 20))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_usage_sync(self, guild_id: int, days: int = 30) -> dict[str, int]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(translations),0) translations,
+                       COALESCE(SUM(characters),0) characters,
+                       COALESCE(SUM(errors),0) errors
+                FROM usage_daily
+                WHERE guild_id=? AND day >= date('now', ?)
+                """,
+                (guild_id, f"-{max(1, days)-1} days"),
+            ).fetchone()
+        return {
+            "translations": int(row["translations"]),
+            "characters": int(row["characters"]),
+            "errors": int(row["errors"]),
+        }
+
+
+class StateStore:
+    """SQLite-only state store.
+
+    Configuration, message IDs, webhook credentials, and aggregate counters are
+    kept locally. Message content and attachment bytes are never persisted.
+    """
+
+    def __init__(self, local: LocalStore, default_user: str, default_guild: str, cache_ttl: int):
+        self.local = local
+        self.remote = None  # retained only for compatibility with older extensions
+        self.default_user = default_user
+        self.default_guild = default_guild
+        self.guild_cache: TTLCache[int, GuildSettings] = TTLCache(500, cache_ttl)
+        self.user_cache: TTLCache[int, UserSettings] = TTLCache(5000, cache_ttl)
+        self.channel_cache: TTLCache[tuple[int, int], ChannelRule | bool] = TTLCache(5000, cache_ttl)
+        self.room_cache: TTLCache[tuple[int, int], TranslationRoom | bool] = TTLCache(5000, cache_ttl)
+
+    async def initialize(self) -> None:
+        await self.local.initialize()
+        log.info("Local SQLite state initialized at %s", self.local.path)
+
+    async def get_guild(self, guild_id: int) -> GuildSettings:
+        cached = self.guild_cache.get(guild_id)
+        if cached:
+            return cached
+        value = await asyncio.to_thread(self.local.get_guild_sync, guild_id)
+        value = value or GuildSettings(guild_id=guild_id, default_target=self.default_guild)
+        self.guild_cache.set(guild_id, value)
+        return value
+
+    async def save_guild(self, value: GuildSettings) -> None:
+        await asyncio.to_thread(self.local.upsert_guild_sync, value)
+        self.guild_cache.set(value.guild_id, value)
+
+    async def get_user(self, user_id: int) -> UserSettings:
+        cached = self.user_cache.get(user_id)
+        if cached:
+            return cached
+        value = await asyncio.to_thread(self.local.get_user_sync, user_id)
+        value = value or UserSettings(user_id=user_id, preferred_language=self.default_user)
+        self.user_cache.set(user_id, value)
+        return value
+
+    async def save_user(self, value: UserSettings) -> None:
+        await asyncio.to_thread(self.local.upsert_user_sync, value)
+        self.user_cache.set(value.user_id, value)
+
+    async def get_channel_rule(self, guild_id: int, channel_id: int) -> ChannelRule | None:
+        key = (guild_id, channel_id)
+        cached = self.channel_cache.get(key)
+        if cached is False:
+            return None
+        if isinstance(cached, ChannelRule):
+            return cached
+        value = await asyncio.to_thread(self.local.get_channel_rule_sync, guild_id, channel_id)
+        self.channel_cache.set(key, value if value else False)
+        return value
+
+    async def list_channel_rules(self, guild_id: int) -> list[ChannelRule]:
+        return await asyncio.to_thread(self.local.list_channel_rules_sync, guild_id)
+
+    async def save_channel_rule(self, value: ChannelRule) -> None:
+        await asyncio.to_thread(self.local.upsert_channel_rule_sync, value)
+        self.channel_cache.set((value.guild_id, value.channel_id), value)
+
+    async def delete_channel_rule(self, guild_id: int, channel_id: int) -> None:
+        await asyncio.to_thread(self.local.delete_channel_rule_sync, guild_id, channel_id)
+        self.channel_cache.set((guild_id, channel_id), False)
+
+    async def link_translation_channel(
+        self,
+        guild_id: int,
+        source_channel_id: int,
+        destination_channel_id: int,
+        destination_language: str,
+        created_by: int | None,
+    ) -> TranslationRoom:
+        room = await asyncio.to_thread(
+            self.local.link_translation_channel_sync,
+            guild_id,
+            source_channel_id,
+            destination_channel_id,
+            destination_language,
+            created_by,
+            "en",
+        )
+        self.room_cache.pop((guild_id, source_channel_id))
+        self.room_cache.pop((guild_id, destination_channel_id))
+        return room
+
+    async def get_translation_room_for_channel(self, guild_id: int, channel_id: int) -> TranslationRoom | None:
+        key = (guild_id, channel_id)
+        cached = self.room_cache.get(key)
+        if cached is False:
+            return None
+        if isinstance(cached, TranslationRoom):
+            return cached
+        value = await asyncio.to_thread(self.local.get_translation_room_for_channel_sync, guild_id, channel_id)
+        self.room_cache.set(key, value if value else False)
+        return value
+
+    async def list_translation_room_channels(self, room_id: int) -> list[TranslationRoomChannel]:
+        return await asyncio.to_thread(self.local.list_translation_room_channels_sync, room_id)
+
+    async def list_translation_rooms(self, guild_id: int) -> list[tuple[TranslationRoom, list[TranslationRoomChannel]]]:
+        return await asyncio.to_thread(self.local.list_translation_rooms_sync, guild_id)
+
+    async def set_translation_room_channel_language(self, guild_id: int, channel_id: int, language: str) -> bool:
+        result = await asyncio.to_thread(
+            self.local.set_translation_room_channel_language_sync, guild_id, channel_id, language
+        )
+        self.room_cache.pop((guild_id, channel_id))
+        return result
+
+    async def remove_translation_room_channel(self, guild_id: int, channel_id: int) -> str:
+        room = await self.get_translation_room_for_channel(guild_id, channel_id)
+        members = await self.list_translation_room_channels(room.room_id) if room else []
+        result = await asyncio.to_thread(self.local.remove_translation_room_channel_sync, guild_id, channel_id)
+        self.room_cache.pop((guild_id, channel_id))
+        for member in members:
+            self.room_cache.pop((guild_id, member.channel_id))
+        return result
+
+    async def delete_translation_room_for_channel(self, guild_id: int, channel_id: int) -> bool:
+        room = await self.get_translation_room_for_channel(guild_id, channel_id)
+        members = await self.list_translation_room_channels(room.room_id) if room else []
+        result = await asyncio.to_thread(
+            self.local.delete_translation_room_for_channel_sync, guild_id, channel_id
+        )
+        for member in members:
+            self.room_cache.pop((guild_id, member.channel_id))
+        self.room_cache.pop((guild_id, channel_id))
+        return result
+
+    async def get_bridge_webhook(self, guild_id: int, channel_id: int) -> BridgeWebhook | None:
+        return await asyncio.to_thread(self.local.get_bridge_webhook_sync, guild_id, channel_id)
+
+    async def save_bridge_webhook(self, value: BridgeWebhook) -> None:
+        await asyncio.to_thread(self.local.upsert_bridge_webhook_sync, value)
+
+    async def delete_bridge_webhook(self, guild_id: int, channel_id: int) -> None:
+        await asyncio.to_thread(self.local.delete_bridge_webhook_sync, guild_id, channel_id)
+
+    async def replace_bridge_message_links(
+        self,
+        guild_id: int,
+        origin_channel_id: int,
+        origin_message_id: int,
+        destination_channel_id: int,
+        translated_message_ids: list[int],
+    ) -> None:
+        await asyncio.to_thread(
+            self.local.replace_bridge_message_links_sync,
+            guild_id,
+            origin_channel_id,
+            origin_message_id,
+            destination_channel_id,
+            translated_message_ids,
+        )
+
+    async def get_bridge_message_links(
+        self, guild_id: int, origin_channel_id: int, origin_message_id: int
+    ) -> list[BridgeMessageLink]:
+        return await asyncio.to_thread(
+            self.local.get_bridge_message_links_sync, guild_id, origin_channel_id, origin_message_id
+        )
+
+    async def get_bridge_message_links_for_destination(
+        self,
+        guild_id: int,
+        origin_channel_id: int,
+        origin_message_id: int,
+        destination_channel_id: int,
+    ) -> list[BridgeMessageLink]:
+        return await asyncio.to_thread(
+            self.local.get_bridge_message_links_for_destination_sync,
+            guild_id,
+            origin_channel_id,
+            origin_message_id,
+            destination_channel_id,
+        )
+
+    async def get_bridge_origin_for_translated(
+        self, guild_id: int, translated_message_id: int
+    ) -> BridgeMessageLink | None:
+        return await asyncio.to_thread(
+            self.local.get_bridge_origin_for_translated_sync, guild_id, translated_message_id
+        )
+
+    async def delete_bridge_message_links(
+        self, guild_id: int, origin_channel_id: int, origin_message_id: int
+    ) -> None:
+        await asyncio.to_thread(
+            self.local.delete_bridge_message_links_sync, guild_id, origin_channel_id, origin_message_id
+        )
+
+    async def delete_bridge_link_by_translated(self, guild_id: int, translated_message_id: int) -> None:
+        await asyncio.to_thread(
+            self.local.delete_bridge_link_by_translated_sync, guild_id, translated_message_id
+        )
+
+    async def record_usage(self, guild_id: int, characters: int, error: bool = False) -> None:
+        translations = 0 if error else 1
+        errors = 1 if error else 0
+        await asyncio.to_thread(self.local.record_usage_sync, guild_id, translations, characters, errors)
+
+    async def flush_stats(self) -> None:
+        # SQLite writes are immediate; retained as a compatibility no-op.
+        return None
+
+    async def get_usage(self, guild_id: int, days: int = 30) -> dict[str, int]:
+        return await asyncio.to_thread(self.local.get_usage_sync, guild_id, days)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _channel_from_sqlite(row: sqlite3.Row) -> ChannelRule:
+    try:
+        targets = tuple(json.loads(row["target_languages"]))
+    except Exception:
+        targets = ("en",)
+    return ChannelRule(
+        guild_id=int(row["guild_id"]),
+        channel_id=int(row["channel_id"]),
+        enabled=bool(row["enabled"]),
+        target_languages=targets or ("en",),
+        source_language=row["source_language"] or None,
+        translate_bots=bool(row["translate_bots"]),
+        reply_mode=str(row["reply_mode"]),
+    )
+
+
+def _room_from_sqlite(row: sqlite3.Row) -> TranslationRoom:
+    return TranslationRoom(
+        room_id=int(row["room_id"]),
+        guild_id=int(row["guild_id"]),
+        primary_channel_id=int(row["primary_channel_id"]),
+        primary_language=str(row["primary_language"] or "en"),
+        enabled=bool(row["enabled"]),
+        created_by=int(row["created_by"]) if row["created_by"] is not None else None,
+    )
+
+
+def _room_channel_from_sqlite(row: sqlite3.Row) -> TranslationRoomChannel:
+    return TranslationRoomChannel(
+        room_id=int(row["room_id"]),
+        guild_id=int(row["guild_id"]),
+        channel_id=int(row["channel_id"]),
+        language=str(row["language"]),
+        is_primary=bool(row["is_primary"]),
+        enabled=bool(row["enabled"]),
+    )
+
+
+def _webhook_from_sqlite(row: sqlite3.Row) -> BridgeWebhook:
+    return BridgeWebhook(
+        guild_id=int(row["guild_id"]),
+        channel_id=int(row["channel_id"]),
+        webhook_id=int(row["webhook_id"]),
+        webhook_token=str(row["webhook_token"]),
+    )
+
+
+def _bridge_link_from_sqlite(row: sqlite3.Row) -> BridgeMessageLink:
+    return BridgeMessageLink(
+        guild_id=int(row["guild_id"]),
+        origin_channel_id=int(row["origin_channel_id"]),
+        origin_message_id=int(row["origin_message_id"]),
+        destination_channel_id=int(row["destination_channel_id"]),
+        part_index=int(row["part_index"]),
+        translated_message_id=int(row["translated_message_id"]),
+    )

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "discord-free-translator-bot"
+version = "1.8.1"
+description = "Self-hosted Discord translation bot with local translation models, SQLite state, and bidirectional multilingual channel rooms."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "discord.py==2.7.1",
+  "aiohttp>=3.9,<4",
+  "argostranslate==1.11.0",
+  "lingua-language-detector==2.2.0",
+  "python-dotenv>=1.0,<2.0",
+  "torch>=2.5,<3",
+  "transformers>=4.45,<5",
+  "sentencepiece>=0.2,<1",
+  "huggingface-hub>=0.28,<2",
+  "ctranslate2==4.8.1",
+]
+
+[project.scripts]
+discord-translator-bot = "translator_bot.app:main"
+discord-translator-models = "translator_bot.model_cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

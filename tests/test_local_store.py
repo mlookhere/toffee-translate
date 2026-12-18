@@ -1,0 +1,98 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from translator_bot.db import (
+    BridgeWebhook,
+    ChannelRule,
+    GuildSettings,
+    LocalStore,
+    UserSettings,
+)
+
+
+class LocalStoreTests(unittest.TestCase):
+    def test_roundtrip_and_multilingual_room(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+
+            store.upsert_guild_sync(GuildSettings(1, True, "fr", False))
+            self.assertEqual(store.get_guild_sync(1).default_target, "fr")
+
+            store.upsert_user_sync(UserSettings(2, "de", True))
+            self.assertTrue(store.get_user_sync(2).opt_out)
+
+            rule = ChannelRule(1, 3, True, ("es", "fr"), None, False, "reply")
+            store.upsert_channel_rule_sync(rule)
+            self.assertEqual(store.get_channel_rule_sync(1, 3).target_languages, ("es", "fr"))
+
+            room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            self.assertEqual(room.primary_channel_id, 10)
+            self.assertEqual(room.primary_language, "en")
+
+            # Adding from an existing satellite joins the same room, rather than
+            # creating a second one. This enables General <-> Korean <-> Spanish.
+            room2 = store.link_translation_channel_sync(1, 20, 30, "es", 99)
+            self.assertEqual(room2.room_id, room.room_id)
+            with self.assertRaises(ValueError):
+                store.link_translation_channel_sync(1, 20, 10, "ko", 99)
+            members = store.list_translation_room_channels_sync(room.room_id)
+            self.assertEqual(
+                {(m.channel_id, m.language, m.is_primary) for m in members},
+                {(10, "en", True), (20, "ko", False), (30, "es", False)},
+            )
+
+            store.upsert_bridge_webhook_sync(BridgeWebhook(1, 20, 444, "secret-token"))
+            webhook = store.get_bridge_webhook_sync(1, 20)
+            self.assertEqual(webhook.webhook_id, 444)
+            self.assertEqual(webhook.webhook_token, "secret-token")
+
+            store.replace_bridge_message_links_sync(1, 10, 555, 20, [777, 778])
+            links = store.get_bridge_message_links_for_destination_sync(1, 10, 555, 20)
+            self.assertEqual([link.translated_message_id for link in links], [777, 778])
+            reverse = store.get_bridge_origin_for_translated_sync(1, 777)
+            self.assertEqual((reverse.origin_channel_id, reverse.origin_message_id), (10, 555))
+
+            store.record_usage_sync(1, 1, 123, 0)
+            usage = store.get_usage_sync(1, 30)
+            self.assertEqual(usage["translations"], 1)
+            self.assertEqual(usage["characters"], 123)
+
+    def test_legacy_one_way_mirrors_migrate_to_english_room(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                """
+                CREATE TABLE channel_mirrors (
+                    guild_id INTEGER NOT NULL,
+                    source_channel_id INTEGER NOT NULL,
+                    destination_channel_id INTEGER NOT NULL,
+                    target_language TEXT NOT NULL,
+                    source_language TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    translate_bots INTEGER NOT NULL DEFAULT 0,
+                    created_by INTEGER,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, source_channel_id, destination_channel_id)
+                );
+                INSERT INTO channel_mirrors VALUES(1, 100, 200, 'ko', NULL, 1, 0, 99, 'now');
+                INSERT INTO channel_mirrors VALUES(1, 100, 300, 'es', NULL, 1, 0, 99, 'now');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = LocalStore(path)
+            store.initialize_sync()
+            room = store.get_translation_room_for_channel_sync(1, 100)
+            self.assertIsNotNone(room)
+            self.assertEqual(room.primary_channel_id, 100)
+            members = store.list_translation_room_channels_sync(room.room_id)
+            self.assertEqual({m.channel_id: m.language for m in members}, {100: "en", 200: "ko", 300: "es"})
+
+
+if __name__ == "__main__":
+    unittest.main()
