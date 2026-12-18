@@ -52,7 +52,11 @@ def isolated_listener():
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
-        method.decorator_list = []
+        # Strip gateway listener decorators, but preserve staticmethod binding.
+        method.decorator_list = [
+            decorator for decorator in method.decorator_list
+            if isinstance(decorator, ast.Name) and decorator.id == "staticmethod"
+        ]
     isolated_class = ast.ClassDef(name="IsolatedListener", bases=[], keywords=[], body=methods, decorator_list=[])
     module = ast.fix_missing_locations(ast.Module(body=[isolated_class], type_ignores=[]))
     discord = SimpleNamespace(
