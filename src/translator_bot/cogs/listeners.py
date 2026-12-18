@@ -89,9 +89,7 @@ class ListenerCog(commands.Cog):
 
     async def cog_load(self) -> None:
         await self.bot.store.recover_room_delivery_claims()
-        for delivery in await self.bot.store.list_room_deliveries():
-            if delivery.state == "uncertain":
-                await self.bot.store.finish_mapped_room_delivery(delivery.key)
+        await self._reconcile_room_deliveries()
         self._room_dispatch_task = asyncio.create_task(self._room_dispatch_loop())
         self._room_lifecycle_task = asyncio.create_task(self._room_lifecycle_loop())
 
@@ -360,7 +358,7 @@ class ListenerCog(commands.Cog):
             and (queued_deliveries is None or member.channel_id in queued_deliveries)
         ]
         if not destinations:
-            return
+            return True
         resolution = await self._resolve_room_source_language(message, fallback_language)
 
         log.debug(
@@ -645,6 +643,8 @@ class ListenerCog(commands.Cog):
             ):
                 continue
             if await self.bot.store.has_room_deliveries(version_key, destination_member.channel_id):
+                continue
+            if destination_member.channel_id in await self.bot.store.terminal_room_destinations(version_key):
                 continue
             result = updates.get(destination_member.language)
             if not self._valid_room_translation(result, destination_member.language):
@@ -1611,6 +1611,8 @@ class ListenerCog(commands.Cog):
             if not self._room_delivery_current(key, version):
                 return
             members = await self.bot.store.list_translation_room_channels(room.room_id)
+            terminal = await self.bot.store.terminal_room_destinations(key)
+            members = [member for member in members if member.channel_id not in terminal]
             queued = await self.bot.store.has_room_deliveries(key)
             if queued:
                 # An initial delivery is still pending or unresolved. Edit only
@@ -1723,8 +1725,15 @@ class ListenerCog(commands.Cog):
 
     async def _recover_room_lifecycle(self) -> None:
         async with self._room_recovery_lock:
+            await self._reconcile_room_deliveries()
             await self._retry_pending_room_deletions()
             await self._retry_pending_room_edits()
+
+    async def _reconcile_room_deliveries(self) -> None:
+        completed, retired = await self.bot.store.reconcile_room_deliveries(time.time())
+        if completed or retired:
+            log.info("Automatic room delivery recovery: %s completed, %s retired without resend", completed, retired)
+            self._room_dispatch_wake.set()
 
     async def _retry_pending_room_edits(self) -> None:
         for key in await self.bot.store.list_pending_room_edits():

@@ -14,6 +14,9 @@ from .cache import TTLCache
 
 log = logging.getLogger(__name__)
 
+# A stale destination must never block a live conversation indefinitely.
+ROOM_DELIVERY_MAX_AGE_SECONDS = 600
+
 
 @dataclass(slots=True)
 class GuildSettings:
@@ -93,6 +96,7 @@ class RoomDelivery:
     attempts: int
     available_at: float
     expected_parts: int = 0
+    queued_at: float = 0
 
     @property
     def key(self) -> tuple[int, int, int, int]:
@@ -241,10 +245,21 @@ class LocalStore:
                     attempts INTEGER NOT NULL DEFAULT 0,
                     available_at REAL NOT NULL DEFAULT 0,
                     expected_parts INTEGER NOT NULL DEFAULT 0,
+                    queued_at REAL NOT NULL DEFAULT 0,
                     PRIMARY KEY(guild_id, origin_channel_id, origin_message_id, destination_channel_id)
                 );
                 CREATE INDEX IF NOT EXISTS room_delivery_destination_idx
                     ON room_delivery_outbox(guild_id, destination_channel_id, origin_message_id);
+
+                CREATE TABLE IF NOT EXISTS room_delivery_terminal (
+                    guild_id INTEGER NOT NULL,
+                    origin_channel_id INTEGER NOT NULL,
+                    origin_message_id INTEGER NOT NULL,
+                    destination_channel_id INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    PRIMARY KEY(guild_id, origin_channel_id, origin_message_id, destination_channel_id)
+                );
 
                 CREATE TABLE IF NOT EXISTS pending_room_edits (
                     guild_id INTEGER NOT NULL,
@@ -274,6 +289,9 @@ class LocalStore:
             outbox_columns = {row["name"] for row in conn.execute("PRAGMA table_info(room_delivery_outbox)")}
             if "expected_parts" not in outbox_columns:
                 conn.execute("ALTER TABLE room_delivery_outbox ADD COLUMN expected_parts INTEGER NOT NULL DEFAULT 0")
+            if "queued_at" not in outbox_columns:
+                conn.execute("ALTER TABLE room_delivery_outbox ADD COLUMN queued_at REAL NOT NULL DEFAULT 0")
+            conn.execute("UPDATE room_delivery_outbox SET queued_at=unixepoch() WHERE queued_at=0")
             self._migrate_legacy_channel_mirrors(conn)
 
     def _migrate_legacy_channel_mirrors(self, conn: sqlite3.Connection) -> None:
@@ -719,19 +737,21 @@ class LocalStore:
                 SELECT 1 FROM bridge_message_links WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?
                 UNION ALL
                 SELECT 1 FROM pending_room_deletions WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?
+                UNION ALL
+                SELECT 1 FROM room_delivery_terminal WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?
                 LIMIT 1
                 """,
-                (*key, *key, *key),
+                (*key, *key, *key, *key),
             ).fetchone():
                 return 0
             cursor = conn.execute(
                 """
                 INSERT INTO room_delivery_outbox(
                     guild_id, origin_channel_id, origin_message_id, destination_channel_id,
-                    room_id, language, source_revision, destination_revision
+                    room_id, language, source_revision, destination_revision, queued_at
                 )
                 SELECT r.guild_id, src.channel_id, ?, dst.channel_id, r.room_id,
-                       dst.language, src.updated_at, dst.updated_at
+                       dst.language, src.updated_at, dst.updated_at, unixepoch()
                 FROM translation_rooms r
                 JOIN translation_room_channels src ON src.room_id=r.room_id
                 JOIN translation_room_channels dst ON dst.room_id=r.room_id
@@ -989,6 +1009,9 @@ class LocalStore:
                         """, delivery.key,
                     )
                     continue
+                if delivery.queued_at and delivery.queued_at <= now - ROOM_DELIVERY_MAX_AGE_SECONDS:
+                    self._terminal_room_delivery(conn, delivery, "retry_window_expired")
+                    continue
                 if expected_key is not None and delivery.key != expected_key:
                     return None
                 if delivery.available_at > now:
@@ -1044,63 +1067,71 @@ class LocalStore:
         with self._connect() as conn:
             return conn.execute("UPDATE room_delivery_outbox SET state='uncertain' WHERE state='sending'").rowcount
 
-    def list_uncertain_room_deliveries_sync(self, guild_id: int, destination_channel_id: int) -> list[RoomDelivery]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM room_delivery_outbox WHERE guild_id=? AND destination_channel_id=?
-                  AND state='uncertain' ORDER BY origin_message_id LIMIT 10
-                """, (guild_id, destination_channel_id),
-            ).fetchall()
-            return [RoomDelivery(**dict(row)) for row in rows]
+    @staticmethod
+    def _terminal_room_delivery(conn: sqlite3.Connection, delivery: RoomDelivery, reason: str) -> None:
+        # Keep a durable ID-only tombstone. An old gateway event or edit must not
+        # recreate a destination whose previous send may have succeeded.
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO room_delivery_terminal
+                (guild_id, origin_channel_id, origin_message_id, destination_channel_id, reason, recorded_at)
+            VALUES(?,?,?,?,?,?)
+            """, (*delivery.key, reason, _now()),
+        )
+        conn.execute(
+            """
+            DELETE FROM room_delivery_outbox WHERE guild_id=? AND origin_channel_id=?
+              AND origin_message_id=? AND destination_channel_id=?
+            """, delivery.key,
+        )
 
-    def resolve_uncertain_room_delivery_sync(
-        self, guild_id: int, destination_channel_id: int, origin_message_id: int, action: str,
-    ) -> bool:
-        """Explicit operator decision only. Never infer an unreturned Discord ID."""
-        if action not in ("release", "retry"):
-            raise ValueError("Unknown recovery action.")
+    def reconcile_room_deliveries_sync(self, now: float) -> tuple[int, int]:
+        """Resolve uncertain and expired unsent work without human intervention.
+
+        Only durable complete receipts establish success. Missing response IDs
+        cannot be inferred safely. Retire those attempts without resending,
+        keeping acknowledged mappings for deletion and preventing later replay.
+        Never touch an active sending claim.
+        """
+        completed = retired = 0
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
+            rows = conn.execute(
                 """
-                SELECT * FROM room_delivery_outbox WHERE guild_id=? AND destination_channel_id=?
-                  AND origin_message_id=? AND state='uncertain'
-                """, (guild_id, destination_channel_id, origin_message_id),
-            ).fetchone()
-            if row is None:
-                return False
-            delivery = RoomDelivery(**dict(row))
-            if action == "retry":
-                if not self._delivery_scope_matches(conn, delivery):
-                    return False
-                if conn.execute(
-                    """
-                    SELECT 1 FROM bridge_message_links WHERE guild_id=? AND origin_channel_id=?
-                      AND origin_message_id=? AND destination_channel_id=?
-                    UNION ALL
-                    SELECT 1 FROM pending_room_deletions WHERE guild_id=? AND origin_channel_id=?
-                      AND origin_message_id=?
-                    LIMIT 1
-                    """, (*delivery.key, *delivery.key[:3]),
-                ).fetchone():
-                    return False
-                conn.execute(
-                    """
-                    UPDATE room_delivery_outbox SET state='pending', expected_parts=0, available_at=0
-                    WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
-                    """, delivery.key,
-                )
-            else:
-                # Keep acknowledged mappings, including partial deliveries. Release
-                # does not itself send, edit, delete or assert a successful delivery.
-                conn.execute(
-                    """
-                    DELETE FROM room_delivery_outbox WHERE guild_id=? AND origin_channel_id=?
-                      AND origin_message_id=? AND destination_channel_id=?
-                    """, delivery.key,
-                )
-            return True
+                SELECT * FROM room_delivery_outbox
+                WHERE state='uncertain'
+                   OR (state='pending' AND queued_at>0 AND queued_at<=?)
+                """, (now - ROOM_DELIVERY_MAX_AGE_SECONDS,),
+            ).fetchall()
+            for row in rows:
+                delivery = RoomDelivery(**dict(row))
+                if delivery.state == "uncertain" and self._delivery_fully_acknowledged(conn, delivery):
+                    deleting = conn.execute(
+                        "SELECT 1 FROM pending_room_deletions WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                        delivery.key[:3],
+                    ).fetchone()
+                    if deleting or self._delivery_scope_matches(conn, delivery):
+                        conn.execute(
+                            """
+                            DELETE FROM room_delivery_outbox WHERE guild_id=? AND origin_channel_id=?
+                              AND origin_message_id=? AND destination_channel_id=?
+                            """, delivery.key,
+                        )
+                        completed += 1
+                        continue
+                reason = "unknown_send_outcome" if delivery.state == "uncertain" else "retry_window_expired"
+                self._terminal_room_delivery(conn, delivery, reason)
+                retired += 1
+        return completed, retired
+
+    def terminal_room_destinations_sync(self, key: tuple[int, int, int]) -> set[int]:
+        with self._connect() as conn:
+            return {row[0] for row in conn.execute(
+                """
+                SELECT destination_channel_id FROM room_delivery_terminal
+                WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?
+                """, key,
+            )}
 
     def confirm_room_delivery_sync(self, key: tuple[int, int, int, int], translated_ids: list[int]) -> bool:
         """Atomically map verified Discord IDs and finish the claim; never infer success."""
@@ -1630,15 +1661,11 @@ class StateStore:
     async def recover_room_delivery_claims(self) -> int:
         return await asyncio.to_thread(self.local.recover_room_delivery_claims_sync)
 
-    async def list_uncertain_room_deliveries(self, guild_id: int, destination_channel_id: int) -> list[RoomDelivery]:
-        return await asyncio.to_thread(self.local.list_uncertain_room_deliveries_sync, guild_id, destination_channel_id)
+    async def reconcile_room_deliveries(self, now: float) -> tuple[int, int]:
+        return await asyncio.to_thread(self.local.reconcile_room_deliveries_sync, now)
 
-    async def resolve_uncertain_room_delivery(
-        self, guild_id: int, destination_channel_id: int, origin_message_id: int, action: str,
-    ) -> bool:
-        return await asyncio.to_thread(
-            self.local.resolve_uncertain_room_delivery_sync, guild_id, destination_channel_id, origin_message_id, action,
-        )
+    async def terminal_room_destinations(self, key: tuple[int, int, int]) -> set[int]:
+        return await asyncio.to_thread(self.local.terminal_room_destinations_sync, key)
 
     async def confirm_room_delivery(self, key: tuple[int, int, int, int], translated_ids: list[int]) -> bool:
         return await asyncio.to_thread(self.local.confirm_room_delivery_sync, key, translated_ids)

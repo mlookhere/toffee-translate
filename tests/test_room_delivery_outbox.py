@@ -159,35 +159,56 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.set_translation_room_channel_language_sync(1, 20, "es")
         self.assertFalse(self.store.finish_mapped_room_delivery_sync(claim.key))
 
-    def test_operator_retry_only_unacknowledged_uncertain_current_scope(self):
-        self.store.enqueue_room_deliveries_sync(1, 10, 100)
-        claim = self.store.claim_room_delivery_sync(1, 20, 0)
-        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
-        self.store.mark_room_delivery_uncertain_sync(claim.key)
-        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(2, 20, 100, "retry"))
-        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 30, 100, "retry"))
-        self.assertTrue(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
-        self.assertIsNotNone(self.store.claim_room_delivery_sync(1, 20, 0))
-
-    def test_operator_release_preserves_known_partial_ids(self):
+    def test_uncertain_send_retires_without_retry_and_unblocks_destination(self):
         self.store.enqueue_room_deliveries_sync(1, 10, 100)
         self.store.enqueue_room_deliveries_sync(1, 10, 101)
         claim = self.store.claim_room_delivery_sync(1, 20, 0)
         self.store.prepare_room_delivery_parts_sync(claim.key, 2)
         self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501)
         self.store.mark_room_delivery_uncertain_sync(claim.key)
-        self.assertEqual([row.key for row in self.store.list_uncertain_room_deliveries_sync(1, 20)], [claim.key])
-        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
-        self.assertTrue(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "release"))
+        self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (0, 1))
+        self.assertEqual(self.store.terminal_room_destinations(claim.key[:3]), {20})
         self.assertEqual(self.store.get_bridge_origin_for_translated_sync(1, 501).origin_message_id, 100)
         self.assertEqual(self.store.claim_room_delivery_sync(1, 20, 0).origin_message_id, 101)
+        self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (0, 0))
 
-    def test_operator_cannot_retry_deleted_or_reconfigured_original(self):
+    def test_unknown_zero_receipt_is_not_retried_after_restart_or_duplicate_event(self):
         self.store.enqueue_room_deliveries_sync(1, 10, 100)
         claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.prepare_room_delivery_parts_sync(claim.key, 1)
+        self.store.mark_room_delivery_uncertain_sync(claim.key)
+        reopened = LocalStore(self.path)
+        reopened.initialize_sync()
+        self.assertEqual(reopened.reconcile_room_deliveries_sync(0), (0, 1))
+        self.assertEqual(reopened.enqueue_room_deliveries_sync(1, 10, 100), 0)
+        self.assertIsNone(reopened.claim_room_delivery_sync(1, 20, 0))
+        self.assertEqual(reopened.terminal_room_destinations(claim.key[:3]), {20})
+
+    def test_complete_uncertain_receipts_resolve_as_success(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.prepare_room_delivery_parts_sync(claim.key, 1)
+        self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501)
+        self.store.mark_room_delivery_uncertain_sync(claim.key)
+        self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (1, 0))
+        self.assertEqual(self.store.terminal_room_destinations(claim.key[:3]), set())
+
+    def test_expired_pending_work_retires_but_active_claim_is_untouched(self):
+        from translator_bot.db import ROOM_DELIVERY_MAX_AGE_SECONDS
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        now = claim.queued_at + ROOM_DELIVERY_MAX_AGE_SECONDS
+        self.assertEqual(self.store.reconcile_room_deliveries_sync(now - 1), (0, 0))
+        self.assertEqual(self.store.reconcile_room_deliveries_sync(now), (0, 1))
+        self.assertEqual([row.key for row in self.store.list_room_deliveries_sync()], [claim.key])
+        self.assertEqual(self.store.terminal_room_destinations(claim.key[:3]), {30})
+
+    def test_changed_scope_does_not_resume_uncertain_receipts(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.prepare_room_delivery_parts_sync(claim.key, 1)
+        self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501)
         self.store.mark_room_delivery_uncertain_sync(claim.key)
         self.store.set_translation_room_channel_language_sync(1, 20, "es")
-        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
-        self.store.mark_pending_room_deletion_sync(1, 10, 100, False)
-        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
-        self.assertTrue(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "release"))
+        self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (0, 1))
+        self.assertEqual(self.store.terminal_room_destinations(claim.key[:3]), {20})

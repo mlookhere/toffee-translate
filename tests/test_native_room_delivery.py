@@ -54,7 +54,7 @@ def isolated_listener():
         "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
         "_discard_room_edit", "_recover_room_lifecycle", "on_resumed", "_room_route_active",
         "_retain_partial_room_delivery", "_delete_room_channel_messages", "_deliver_queued_room_copy", "_dispatch_room_batch",
-        "_valid_room_translation", "_remember_room_results", "_finish_room_message",
+        "_valid_room_translation", "_remember_room_results", "_finish_room_message", "_reconcile_room_deliveries",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
@@ -97,6 +97,8 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             get_guild=AsyncMock(return_value=SimpleNamespace(enabled=True)),
             room_route_active=AsyncMock(return_value=True),
             has_room_deliveries=AsyncMock(return_value=False),
+            terminal_room_destinations=AsyncMock(return_value=set()),
+            reconcile_room_deliveries=AsyncMock(return_value=(0, 0)),
             cancel_pending_room_deliveries=AsyncMock(return_value=False),
             claim_room_delivery=AsyncMock(),
             room_delivery_scope_active=AsyncMock(return_value=True),
@@ -148,6 +150,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_translation_cache = TTLCache(100, 180)
         self.cog._room_dispatch_inputs = TTLCache(100, 60)
         self.cog._room_dispatch_jobs = {}
+        self.cog._room_dispatch_wake = asyncio.Event()
         # The reply refresh is exercised separately; don't leave a sleeping task here.
         self.cog._spawn = lambda coroutine: coroutine.close()
         self.message = SimpleNamespace(
@@ -1102,3 +1105,21 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.cog._retry_pending_room_edits()
         self.cog._refresh_room_message.assert_not_awaited()
         self.assertEqual(self.cog._room_versions[key], 2)
+
+    async def test_autonomous_recovery_wakes_dispatcher_without_admin(self):
+        self.store.reconcile_room_deliveries.return_value = (1, 2)
+        await self.cog._reconcile_room_deliveries()
+        self.store.reconcile_room_deliveries.assert_awaited_once()
+        self.assertTrue(self.cog._room_dispatch_wake.is_set())
+
+    async def test_terminal_destination_does_not_get_refinement(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        self.store.terminal_room_destinations.return_value = {20}
+        result = SimpleNamespace(translated="Changed", source="en", target="ko", engine="gemini")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(), version_key=key, version=1, metric="test", pipeline_started=time.perf_counter(),
+        )
+        self.webhook.send.assert_not_awaited()
+        self.webhook.edit_message.assert_not_awaited()
