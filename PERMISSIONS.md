@@ -36,7 +36,7 @@ This document records effective permissions required by ToffeeTranslate. The [li
 
 The new Manage Messages grant is pending until PR #11 is merged and deployed. Existing installed servers may require a manual role/channel-permission update; changing an invite URL does not automatically change current server grants.
 
-If deletion fails because a permission is missing, restore the grant and restart/reconnect the bot. Pending group deletions remain in SQLite until all members are confirmed deleted. No additional permission beyond the ledger is needed for recovery.
+If deletion fails because a permission is missing, restore the grant; the bot retries automatically while connected. Pending group deletions remain in SQLite until all members are confirmed deleted. No additional permission beyond the ledger is needed for recovery.
 
 ## Planned optional setup grants (issue #13; not required or implemented yet)
 
@@ -52,3 +52,7 @@ Pending source edits also retry on a fresh or resumed Discord session. Recovery 
 Room recovery checks current linked-channel membership and destination language; pending source edits with a changed room membership snapshot are not replayed. No additional permission is required.
 
 Historical webhook recovery uses existing Manage Webhooks, Read Message History and Manage Messages grants. If a previous webhook no longer exists, a confirmed surviving copy may need replacement; its Discord ID, timestamp and reactions cannot be retained in that case. No new permission is required.
+
+M2 durable delivery uses existing Read Message History to retrieve original messages after restart, Manage Webhooks and existing delivery permissions. No additional grants are required. Uncertain sends are automatically reconciled or retired without blind reposting.
+
+M2 delivery recovery is autonomous; no administrator commands or user intervention are required for routine failures. No extra bot grants or scopes are introduced. Genuine missing Discord permissions cannot be granted by the bot itself; initial installation and explicitly chosen configuration remain server-owner decisions. Optional notifications or advanced controls are opt-in only.

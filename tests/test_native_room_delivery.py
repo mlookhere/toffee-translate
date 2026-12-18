@@ -1,6 +1,6 @@
 import ast
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, deque
 from weakref import WeakValueDictionary
 import io
 import logging
@@ -53,7 +53,8 @@ def isolated_listener():
         "_broadcast_room_message", "_consume_background_task", "_attachment_link_fallbacks",
         "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
         "_discard_room_edit", "_recover_room_lifecycle", "on_resumed", "_room_route_active",
-        "_retain_partial_room_delivery", "_delete_room_channel_messages",
+        "_retain_partial_room_delivery", "_delete_room_channel_messages", "_deliver_queued_room_copy", "_dispatch_room_batch",
+        "_valid_room_translation", "_remember_room_results", "_finish_room_message", "_reconcile_room_deliveries", "on_message",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
@@ -73,7 +74,7 @@ def isolated_listener():
         "discord": discord, "io": io, "time": time, "log": logging.getLogger(__name__),
         "room_chunks": room_chunks, "room_body": room_body, "room_description": room_description,
         "attachment_fallback": attachment_fallback, "PreparedAttachment": PreparedAttachment,
-        "asyncio": asyncio, "defaultdict": defaultdict, "BRIDGE_CONTENT_LIMIT": 1950,
+        "asyncio": asyncio, "defaultdict": defaultdict, "deque": deque, "BRIDGE_CONTENT_LIMIT": 1950,
         "is_translatable_message": is_translatable_message, "TranslationError": ValueError,
     }
     exec(compile("from __future__ import annotations\n" + ast.unparse(module), "listeners_delivery_subset.py", "exec"), scope)
@@ -95,6 +96,18 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             record_usage=AsyncMock(),
             get_guild=AsyncMock(return_value=SimpleNamespace(enabled=True)),
             room_route_active=AsyncMock(return_value=True),
+            has_room_deliveries=AsyncMock(return_value=False),
+            terminal_room_destinations=AsyncMock(return_value=set()),
+            reconcile_room_deliveries=AsyncMock(return_value=(0, 0)),
+            cancel_pending_room_deliveries=AsyncMock(return_value=False),
+            claim_room_delivery=AsyncMock(),
+            room_delivery_scope_active=AsyncMock(return_value=True),
+            finish_mapped_room_delivery=AsyncMock(return_value=False),
+            prepare_room_delivery_parts=AsyncMock(return_value=True),
+            acknowledge_room_delivery_part=AsyncMock(return_value=True),
+            retry_room_delivery=AsyncMock(),
+            mark_room_delivery_uncertain=AsyncMock(),
+            defer_room_delivery=AsyncMock(),
             get_bridge_origin_for_translated=AsyncMock(return_value=None),
             get_bridge_message_links=AsyncMock(return_value=[]),
             delete_bridge_message_links=AsyncMock(),
@@ -134,6 +147,10 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_locks = WeakValueDictionary()
         self.cog._room_recovery_lock = asyncio.Lock()
         self.cog._room_delivery_locks = WeakValueDictionary()
+        self.cog._room_translation_cache = TTLCache(100, 180)
+        self.cog._room_dispatch_inputs = TTLCache(100, 60)
+        self.cog._room_dispatch_jobs = {}
+        self.cog._room_dispatch_wake = asyncio.Event()
         # The reply refresh is exercised separately; don't leave a sleeping task here.
         self.cog._spawn = lambda coroutine: coroutine.close()
         self.message = SimpleNamespace(
@@ -401,11 +418,14 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.destination.fetch_message = AsyncMock(return_value=self.message)
         self.store.get_translation_room_for_channel = AsyncMock(return_value=room)
         self.store.get_user = AsyncMock(return_value=SimpleNamespace(opt_out=False))
-        self.store.list_translation_room_channels = AsyncMock(return_value=[self.member])
+        source = SimpleNamespace(channel_id=10, enabled=True, language="en", room_id=1)
+        members = [source, self.member]
+        self.store.list_translation_room_channels = AsyncMock(return_value=members)
+        self.store.get_bridge_message_links.return_value = [SimpleNamespace(destination_channel_id=20)]
         self.cog._broadcast_room_message = AsyncMock()
         await self.cog._refresh_room_message(1, 10, 100, version=2)
         self.cog._broadcast_room_message.assert_awaited_once_with(
-            self.message, room, [self.member], version=2, replace_existing=True,
+            self.message, room, members, version=2, replace_existing=True,
         )
         self.webhook.delete_message.assert_not_awaited()
 
@@ -668,7 +688,9 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         key = (1, 10, 100)
         self.cog._room_versions[key] = 2
         self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True))
-        self.destination.fetch_message = AsyncMock(side_effect=FileNotFoundError("deleted"))
+        error = FileNotFoundError("deleted")
+        error.code = 10008
+        self.destination.fetch_message = AsyncMock(side_effect=error)
         await self.cog._refresh_room_message(*key, version=2)
         self.store.finish_pending_room_edit.assert_awaited_once_with(*key)
         self.webhook.send.assert_not_awaited()
@@ -881,3 +903,297 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501])
         await self.cog._handle_room_delete(1, 20, 502)
         self.original.delete.assert_awaited_once()
+
+    async def test_queued_delivery_claims_exact_destination_before_send(self):
+        from translator_bot.db import RoomDelivery
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 0, 0)
+        self.store.claim_room_delivery.return_value = delivery
+        self.store.finish_mapped_room_delivery.return_value = True
+        async def send(**kwargs):
+            self.store.claim_room_delivery.assert_awaited_once()
+            self.store.room_delivery_scope_active.assert_awaited_once_with(delivery)
+            return SimpleNamespace(id=501)
+        self.webhook.send.side_effect = send
+        self.assertTrue(await self.cog._deliver_queued_room_copy(
+            self.message, None, self.member, delivery, rendered="Translated",
+            translated=False, prepared_attachments=(),
+        ))
+        self.assertEqual(self.store.claim_room_delivery.await_args.args[-1], delivery.key)
+        self.store.finish_mapped_room_delivery.assert_awaited_once_with(delivery.key)
+        self.store.mark_room_delivery_uncertain.assert_not_awaited()
+
+    async def test_queued_delivery_without_claim_never_sends(self):
+        from translator_bot.db import RoomDelivery
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 0, 0)
+        self.store.claim_room_delivery.return_value = None
+        self.assertFalse(await self.cog._deliver_queued_room_copy(
+            self.message, None, self.member, delivery, rendered="Translated",
+            translated=False, prepared_attachments=(),
+        ))
+        self.webhook.send.assert_not_awaited()
+        self.store.mark_room_delivery_uncertain.assert_not_awaited()
+
+    async def test_queued_ambiguous_response_is_quarantined(self):
+        from translator_bot.db import RoomDelivery
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 0, 0)
+        self.store.claim_room_delivery.return_value = delivery
+        self.webhook.send.side_effect = RuntimeError("response lost")
+        self.assertFalse(await self.cog._deliver_queued_room_copy(
+            self.message, None, self.member, delivery, rendered="Translated",
+            translated=False, prepared_attachments=(),
+        ))
+        self.store.mark_room_delivery_uncertain.assert_awaited_once_with(delivery.key)
+        self.store.retry_room_delivery.assert_not_awaited()
+
+    async def test_foreign_language_unavailable_is_not_posted(self):
+        from unittest.mock import Mock
+        room = SimpleNamespace(enabled=True, primary_channel_id=10, primary_language="en")
+        members = [SimpleNamespace(channel_id=10, language="en", enabled=True),
+                   SimpleNamespace(channel_id=20, language="ko", enabled=True)]
+        self.bot.settings.passive_min_chars = 2
+        self.bot.settings.first_visible_soft_deadline_seconds = 0.1
+        self.bot.app_emojis.prewarm = AsyncMock()
+        self.cog._prepare_room_attachments = AsyncMock(return_value=())
+        self.cog._safe_send_pretranslated_room_copy = AsyncMock()
+        self.cog._finish_room_message = AsyncMock()
+        self.cog._resolve_room_source_language = AsyncMock(return_value=SimpleNamespace(
+            language="en", method="test", confidence=None, margin=None,
+        ))
+        self.bot.engine.should_refine_room_message = Mock(return_value=False)
+        result = SimpleNamespace(translated="Original text", source="en", target="ko", engine="Original-language safety mirror")
+        self.bot.engine.start_translate_many_fast = Mock(return_value=SimpleNamespace(
+            final_task=asyncio.create_task(asyncio.sleep(0)), snapshot=lambda: {"ko": result},
+        ))
+        self.assertFalse(await self.cog._broadcast_room_message(self.message, room, members))
+        self.cog._safe_send_pretranslated_room_copy.assert_not_awaited()
+
+    async def test_explicit_send_rejection_is_retryable(self):
+        from translator_bot.db import RoomDelivery
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 1, 0)
+        self.store.claim_room_delivery.return_value = delivery
+        error = RuntimeError("bad request")
+        error.status = 400
+        self.webhook.send.side_effect = error
+        self.assertFalse(await self.cog._deliver_queued_room_copy(
+            self.message, None, self.member, delivery, rendered="Translated",
+            translated=False, prepared_attachments=(),
+        ))
+        self.store.retry_room_delivery.assert_awaited_once()
+        self.store.mark_room_delivery_uncertain.assert_not_awaited()
+
+    async def test_failure_after_accepted_send_is_not_classified_as_rejection(self):
+        from translator_bot.db import RoomDelivery
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 1, 0)
+        self.store.claim_room_delivery.return_value = delivery
+        error = RuntimeError("later operation failed")
+        error.status = 400
+        self.store.acknowledge_room_delivery_part.side_effect = error
+        self.assertFalse(await self.cog._deliver_queued_room_copy(
+            self.message, None, self.member, delivery, rendered="Translated",
+            translated=False, prepared_attachments=(),
+        ))
+        self.store.mark_room_delivery_uncertain.assert_awaited_once_with(delivery.key)
+        self.store.retry_room_delivery.assert_not_awaited()
+
+    async def test_late_translation_reused_without_another_provider_call(self):
+        from unittest.mock import Mock
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        result = SimpleNamespace(translated="늦은 번역", source="en", target="ko", engine="gemini")
+        self.cog._remember_room_results(self.message, key, 1, {"ko": result})
+        room = SimpleNamespace(enabled=True, primary_channel_id=10, primary_language="en")
+        members = [SimpleNamespace(channel_id=10, language="en", enabled=True),
+                   SimpleNamespace(channel_id=20, language="ko", enabled=True)]
+        self.bot.app_emojis.prewarm = AsyncMock()
+        self.cog._prepare_room_attachments = AsyncMock(return_value=())
+        self.cog._safe_send_pretranslated_room_copy = AsyncMock(return_value=True)
+        self.cog._resolve_room_source_language = AsyncMock(return_value=SimpleNamespace(
+            language="en", method="test", confidence=None, margin=None,
+        ))
+        self.bot.engine.start_translate_many_fast = Mock()
+        self.assertTrue(await self.cog._broadcast_room_message(self.message, room, members, version=1))
+        self.bot.engine.start_translate_many_fast.assert_not_called()
+        self.assertEqual(self.cog._safe_send_pretranslated_room_copy.await_args.kwargs["rendered"], "늦은 번역")
+
+    async def test_stale_late_result_cannot_populate_new_generation(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        result = SimpleNamespace(translated="Old", source="en", target="ko", engine="gemini")
+        self.cog._remember_room_results(self.message, key, 1, {"ko": result})
+        self.assertIsNone(self.cog._room_translation_cache.get((key, 1, self.message.content, "ko")))
+
+    async def test_dispatcher_integrates_real_outbox_and_native_sender(self):
+        import tempfile
+        from unittest.mock import Mock
+        from translator_bot.db import LocalStore, StateStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            local = LocalStore(Path(directory) / "state.sqlite3")
+            store = StateStore(local, "discord", "en", 60)
+            await store.initialize()
+            local.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            local.link_translation_channel_sync(1, 10, 30, "es", 99)
+            self.bot.store = store
+            self.message.author.id = 123
+            self.message.author.bot = False
+            self.message.webhook_id = None
+            self.destination.fetch_message = AsyncMock(return_value=self.message)
+            self.bot.app_emojis.prewarm = AsyncMock()
+            self.bot.settings.first_visible_soft_deadline_seconds = 0.1
+            self.cog._prepare_room_attachments = AsyncMock(return_value=())
+            self.cog._resolve_room_source_language = AsyncMock(return_value=SimpleNamespace(
+                language="en", method="test", confidence=None, margin=None,
+            ))
+            self.bot.engine.should_refine_room_message = Mock(return_value=False)
+            results = {
+                "ko": SimpleNamespace(translated="번역", source="en", target="ko", engine="Google NMT"),
+                "es": SimpleNamespace(translated="Original text", source="en", target="es", engine="Original-language safety mirror"),
+            }
+            self.bot.engine.start_translate_many_fast = Mock(return_value=SimpleNamespace(
+                final_task=asyncio.create_task(asyncio.sleep(0)), snapshot=lambda: results,
+            ))
+            key = (1, 10, 100)
+            self.assertEqual(await store.enqueue_room_deliveries(*key), 2)
+            ready = await store.ready_room_deliveries(time.time())
+            await self.cog._dispatch_room_batch(key, ready)
+            self.bot.engine.start_translate_many_fast.assert_called_once()
+            self.assertEqual(set(self.bot.engine.start_translate_many_fast.call_args.args[1]), {"ko", "es"})
+            self.webhook.send.assert_awaited_once()
+            self.assertEqual(self.webhook.send.await_args.kwargs["content"], "번역")
+            remaining = await store.list_room_deliveries()
+            self.assertEqual([(row.destination_channel_id, row.state) for row in remaining], [(30, "pending")])
+            self.assertEqual(remaining[0].attempts, 1)
+            links = await store.get_bridge_message_links(*key)
+            self.assertEqual([(link.destination_channel_id, link.translated_message_id) for link in links], [(20, 501)])
+
+    async def test_source_deleted_before_first_copy_cancels_real_outbox(self):
+        import tempfile
+        from translator_bot.db import LocalStore, StateStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            local = LocalStore(Path(directory) / "state.sqlite3")
+            store = StateStore(local, "discord", "en", 60)
+            await store.initialize()
+            local.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            self.bot.store = store
+            key = (1, 10, 100)
+            self.assertEqual(await store.enqueue_room_deliveries(*key), 1)
+            await self.cog._handle_room_delete(*key)
+            self.assertEqual(await store.list_room_deliveries(), [])
+            self.webhook.send.assert_not_awaited()
+
+    async def test_queued_multipart_acknowledges_first_before_second_request(self):
+        from translator_bot.db import RoomDelivery
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 0, 0)
+        self.store.claim_room_delivery.return_value = delivery
+        self.store.finish_mapped_room_delivery.return_value = True
+        async def send(**kwargs):
+            if self.webhook.send.await_count == 1:
+                return SimpleNamespace(id=501)
+            self.store.acknowledge_room_delivery_part.assert_awaited_once_with(delivery.key, 0, 501)
+            return SimpleNamespace(id=502)
+        self.webhook.send.side_effect = send
+        self.assertTrue(await self.cog._deliver_queued_room_copy(
+            self.message, None, self.member, delivery, rendered="x" * 2100,
+            translated=False, prepared_attachments=(),
+        ))
+        self.store.prepare_room_delivery_parts.assert_awaited_once_with(delivery.key, 2)
+        self.store.acknowledge_room_delivery_part.assert_awaited_with(delivery.key, 1, 502)
+        self.store.replace_bridge_message_links.assert_not_awaited()
+
+    async def test_recovery_does_not_invalidate_active_initial_dispatch(self):
+        key = (1, 10, 100)
+        self.store.list_pending_room_edits.return_value = [key]
+        self.cog._room_versions[key] = 2
+        self.cog._room_dispatch_jobs[key] = object()
+        self.cog._refresh_room_message = AsyncMock()
+        await self.cog._retry_pending_room_edits()
+        self.cog._refresh_room_message.assert_not_awaited()
+        self.assertEqual(self.cog._room_versions[key], 2)
+
+    async def test_autonomous_recovery_wakes_dispatcher_without_admin(self):
+        self.store.reconcile_room_deliveries.return_value = (1, 2)
+        await self.cog._reconcile_room_deliveries()
+        self.store.reconcile_room_deliveries.assert_awaited_once()
+        self.assertTrue(self.cog._room_dispatch_wake.is_set())
+
+    async def test_terminal_destination_does_not_get_refinement(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        self.store.terminal_room_destinations.return_value = {20}
+        result = SimpleNamespace(translated="Changed", source="en", target="ko", engine="gemini")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(), version_key=key, version=1, metric="test", pipeline_started=time.perf_counter(),
+        )
+        self.webhook.send.assert_not_awaited()
+        self.webhook.edit_message.assert_not_awaited()
+
+    async def test_edit_never_backfills_newly_linked_or_unmapped_channels(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        room = SimpleNamespace(enabled=True, room_id=1)
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=room)
+        self.message.webhook_id = None
+        self.message.author.bot = False
+        self.message.author.id = 123
+        self.destination.fetch_message = AsyncMock(return_value=self.message)
+        self.store.get_user = AsyncMock(return_value=SimpleNamespace(opt_out=False))
+        members = [SimpleNamespace(channel_id=cid, enabled=True) for cid in (10, 20, 30)]
+        self.store.list_translation_room_channels = AsyncMock(return_value=members)
+        self.store.get_bridge_message_links.return_value = [SimpleNamespace(destination_channel_id=20)]
+        self.cog._broadcast_room_message = AsyncMock(return_value=True)
+        await self.cog._refresh_room_message(*key, version=2)
+        self.assertEqual(self.cog._broadcast_room_message.await_args.args[2], members[:2])
+
+    async def test_edit_unknown_channel_does_not_cascade_delete(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True))
+        error = FileNotFoundError("unknown channel")
+        error.code = 10003
+        self.destination.fetch_message = AsyncMock(side_effect=error)
+        self.cog._handle_room_delete = AsyncMock()
+        await self.cog._refresh_room_message(*key, version=2)
+        self.cog._handle_room_delete.assert_not_awaited()
+        self.store.finish_pending_room_edit.assert_not_awaited()
+
+    async def test_early_edit_does_not_drop_initial_intake_or_cache_stale_content(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        self.cog._room_context = {}
+        self.bot.user = SimpleNamespace(id=999)
+        self.bot.settings.max_translation_chars = 4000
+        self.bot.settings.qwen_context_messages = 0
+        self.message.webhook_id = None
+        self.message.author.bot = False
+        self.message.author.id = 123
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True, room_id=1))
+        self.store.get_user = AsyncMock(return_value=SimpleNamespace(opt_out=False))
+        self.store.enqueue_room_deliveries = AsyncMock(return_value=1)
+        await self.cog.on_message(self.message)
+        self.store.enqueue_room_deliveries.assert_awaited_once_with(*key)
+        self.assertIsNone(self.cog._room_dispatch_inputs.get(key))
+        self.assertEqual(self.cog._room_versions[key], 2)
+        self.assertTrue(self.cog._room_dispatch_wake.is_set())
+
+    async def test_webhook_timeout_quarantines_claim_without_blind_retry(self):
+        from unittest.mock import patch
+        from translator_bot.db import RoomDelivery
+
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 1, 0)
+        self.store.claim_room_delivery.return_value = delivery
+        original_timeout = asyncio.timeout
+
+        async def slow_send(**kwargs):
+            await asyncio.sleep(10)
+
+        self.webhook.send.side_effect = slow_send
+        with patch.object(asyncio, "timeout", side_effect=lambda _: original_timeout(0.01)):
+            self.assertFalse(await self.cog._deliver_queued_room_copy(
+                self.message, None, self.member, delivery, rendered="Translated",
+                translated=False, prepared_attachments=(),
+            ))
+        self.store.mark_room_delivery_uncertain.assert_awaited_once_with(delivery.key)
+        self.store.retry_room_delivery.assert_not_awaited()
+        self.store.acknowledge_room_delivery_part.assert_not_awaited()

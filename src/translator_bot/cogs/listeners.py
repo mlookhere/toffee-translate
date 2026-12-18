@@ -12,7 +12,7 @@ import discord
 from discord.ext import commands
 
 from ..cache import TTLCache
-from ..db import TranslationRoom, TranslationRoomChannel
+from ..db import RoomDelivery, TranslationRoom, TranslationRoomChannel
 from ..discord_utils import translation_embeds
 from ..languages import FLAG_TO_LANGUAGE
 from ..room_presentation import (
@@ -57,6 +57,12 @@ class ListenerCog(commands.Cog):
         self._room_internal_deletes: TTLCache[tuple[int, int, int], bool] = TTLCache(50000, 600)
         self._room_locks: WeakValueDictionary[tuple[int, int, int], asyncio.Lock] = WeakValueDictionary()
         self._room_recovery_lock = asyncio.Lock()
+        self._room_dispatch_wake = asyncio.Event()
+        self._room_dispatch_task: asyncio.Task | None = None
+        self._room_lifecycle_task: asyncio.Task | None = None
+        self._room_dispatch_jobs: dict[tuple[int, int, int], asyncio.Task] = {}
+        self._room_dispatch_inputs = TTLCache(512, 60)
+        self._room_translation_cache = TTLCache(1024, 180)
         self._room_delivery_locks: WeakValueDictionary[tuple[int, int, int, int], asyncio.Lock] = WeakValueDictionary()
 
     def _room_group_lock(self, key: tuple[int, int, int]) -> asyncio.Lock:
@@ -81,8 +87,18 @@ class ListenerCog(commands.Cog):
         task.add_done_callback(self._tasks.discard)
         return True
 
+    async def cog_load(self) -> None:
+        await self.bot.store.recover_room_delivery_claims()
+        await self._reconcile_room_deliveries()
+        self._room_dispatch_task = asyncio.create_task(self._room_dispatch_loop())
+        self._room_lifecycle_task = asyncio.create_task(self._room_lifecycle_loop())
+
     def cog_unload(self) -> None:
-        for task in self._tasks:
+        if self._room_dispatch_task is not None:
+            self._room_dispatch_task.cancel()
+        if self._room_lifecycle_task is not None:
+            self._room_lifecycle_task.cancel()
+        for task in (*self._tasks, *self._room_dispatch_jobs.values()):
             task.cancel()
 
     @commands.Cog.listener()
@@ -113,7 +129,19 @@ class ListenerCog(commands.Cog):
             has_payload = bool(message.content or message.attachments or message.stickers)
             if has_payload:
                 if len(message.content or "") <= self.bot.settings.max_translation_chars:
-                    members = await self.bot.store.list_translation_room_channels(room.room_id)
+                    key = (message.guild.id, message.channel.id, message.id)
+                    async with self._room_group_lock(key):
+                        if self._room_deleted.get(key):
+                            return
+                        # An edit event may precede completion of gateway intake.
+                        # Durable enqueue, not the in-memory generation, deduplicates.
+                        previously_seen = key in self._room_versions
+                        if not await self.bot.store.enqueue_room_deliveries(*key):
+                            return
+                        if self._room_deleted.get(key):
+                            await self.bot.store.cancel_pending_room_deliveries(key)
+                            return
+                        self._room_versions.setdefault(key, 1)
                     history = self._room_context.setdefault(
                         room.room_id,
                         deque(maxlen=max(1, self.bot.settings.qwen_context_messages or 1)),
@@ -124,14 +152,9 @@ class ListenerCog(commands.Cog):
                         compact = " ".join((message.content or "").split())
                         if compact:
                             history.append(f"{author}: {compact[:700]}")
-                    key = (message.guild.id, message.channel.id, message.id)
-                    if self._room_deleted.get(key) or key in self._room_versions:
-                        return
-                    self._room_versions[key] = 1
-                    if not self._spawn(self._broadcast_room_message(
-                        message, room, members, context=context_snapshot, version=1,
-                    )):
-                        self._room_versions.pop(key, None)
+                    if not previously_seen and self._room_versions.get(key) == 1:
+                        self._room_dispatch_inputs.set(key, (message, context_snapshot))
+                    self._room_dispatch_wake.set()
                 else:
                     log.warning(
                         "Skipping translation-room message %s: content length %d exceeds MAX_TRANSLATION_CHARS",
@@ -165,6 +188,135 @@ class ListenerCog(commands.Cog):
     # Bidirectional/multilingual translation rooms
     # -------------------------------------------------------------------------
 
+    async def _room_dispatch_loop(self) -> None:
+        """Bounded source batches; unrelated destinations never share a send claim."""
+        await self.bot.wait_until_ready()
+        while not self.bot.is_closed():
+            try:
+                if self.bot.is_ready():
+                    ready = await self.bot.store.ready_room_deliveries(time.time())
+                    batches = defaultdict(list)
+                    for delivery in ready:
+                        if delivery.key[:3] not in self._room_dispatch_jobs:
+                            batches[delivery.key[:3]].append(delivery)
+                    capacity = max(0, min(8, self.bot.settings.max_passive_jobs) - len(self._room_dispatch_jobs))
+                    for key, deliveries in list(batches.items())[:capacity]:
+                        task = asyncio.create_task(self._dispatch_room_batch(key, deliveries))
+                        self._room_dispatch_jobs[key] = task
+                        task.add_done_callback(lambda completed, k=key: self._room_dispatch_done(k, completed))
+            except Exception:
+                log.exception("Room delivery dispatcher scan failed")
+            try:
+                await asyncio.wait_for(self._room_dispatch_wake.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
+            self._room_dispatch_wake.clear()
+
+    def _room_dispatch_done(self, key: tuple[int, int, int], task: asyncio.Task) -> None:
+        self._room_dispatch_jobs.pop(key, None)
+        self._consume_background_task(task)
+        self._room_dispatch_wake.set()
+
+    async def _dispatch_room_batch(self, key: tuple[int, int, int], deliveries: list[RoomDelivery]) -> None:
+        guild_id, channel_id, message_id = key
+        try:
+            if self._room_deleted.get(key):
+                await self.bot.store.cancel_pending_room_deliveries(key)
+                return
+            if not self.bot.guild_access_allowed(guild_id) or self.bot.get_guild(guild_id) is None:
+                return
+            room = await self.bot.store.get_translation_room_for_channel(guild_id, channel_id)
+            if room is None or not room.enabled:
+                return
+            version = self._room_versions.setdefault(key, 1)
+            cached = self._room_dispatch_inputs.get(key) if version == 1 and all(d.attempts == 0 for d in deliveries) else None
+            context = ()
+            if cached is not None:
+                message, context = cached
+            else:
+                channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+                message = await channel.fetch_message(message_id)
+            if message.webhook_id is not None or message.author.bot or (await self.bot.store.get_user(message.author.id)).opt_out:
+                await self.bot.store.cancel_pending_room_deliveries(key)
+                return
+            if not self._room_delivery_current(key, version):
+                return
+            members = await self.bot.store.list_translation_room_channels(room.room_id)
+            queued = {d.destination_channel_id: d for d in deliveries if d.room_id == room.room_id}
+            await self._broadcast_room_message(
+                message, room, members, context=context, version=version, queued_deliveries=queued,
+            )
+        except discord.NotFound as exc:
+            if getattr(exc, "code", None) == 10008:
+                await self._handle_room_delete(*key)
+            else:
+                log.warning("Could not resolve original for room delivery %s", key)
+        except Exception:
+            log.exception("Room delivery batch failed for %s", key)
+        finally:
+            # Only still-pending rows are deferred; claimed/finished/uncertain rows
+            # are not blindly retried by this path.
+            for delivery in deliveries:
+                await self.bot.store.defer_room_delivery(delivery.key, time.time())
+
+    async def _deliver_queued_room_copy(self, message, room, member, delivery: RoomDelivery, **kwargs) -> bool:
+        key = delivery.key
+        lock = self._room_delivery_locks.setdefault(key, asyncio.Lock())
+        claim = None
+        possibly_sent = 0
+
+        async def before_send(index: int, total: int) -> bool:
+            nonlocal claim, possibly_sent
+            if not self._room_delivery_current(key[:3], kwargs.get("version")):
+                return False
+            if claim is None:
+                claim = await self.bot.store.claim_room_delivery(key[0], key[3], time.time(), key)
+            if claim is None or not await self.bot.store.room_delivery_scope_active(claim):
+                return False
+            if index == 0 and not await self.bot.store.prepare_room_delivery_parts(key, total):
+                return False
+            if not self._room_delivery_current(key[:3], kwargs.get("version")):
+                return False
+            possibly_sent += 1
+            return True
+
+        async def on_accepted(index: int, message_id: int) -> None:
+            async with self._room_group_lock(key[:3]):
+                if not await self.bot.store.acknowledge_room_delivery_part(key, index, message_id):
+                    raise RuntimeError("Could not persist acknowledged Discord message ID")
+
+        def on_rejected() -> None:
+            nonlocal possibly_sent
+            possibly_sent -= 1
+
+        async with lock:
+            try:
+                delivered = await self._send_pretranslated_room_copy(
+                    message, room, member, before_send=before_send, on_rejected=on_rejected,
+                    on_accepted=on_accepted, **kwargs,
+                )
+                if claim is not None:
+                    async with self._room_group_lock(key[:3]):
+                        if await self.bot.store.finish_mapped_room_delivery(key):
+                            return bool(delivered)
+            except asyncio.CancelledError:
+                # Startup recovery quarantines any sending row after interruption.
+                raise
+            except discord.HTTPException as exc:
+                log.warning("Queued Discord delivery failed for %s: %s", key, exc)
+            except Exception:
+                log.exception("Queued room delivery failed for %s", key)
+            if claim is not None:
+                if possibly_sent:
+                    async with self._room_group_lock(key[:3]):
+                        if await self.bot.store.finish_mapped_room_delivery(key):
+                            return False
+                        await self.bot.store.mark_room_delivery_uncertain(key)
+                else:
+                    if not await self.bot.store.retry_room_delivery(key, time.time() + min(60, 2 ** min(claim.attempts, 6))):
+                        await self.bot.store.mark_room_delivery_uncertain(key)
+            return False
+
     async def _broadcast_room_message(
         self,
         message: discord.Message,
@@ -174,14 +326,15 @@ class ListenerCog(commands.Cog):
         context: tuple[str, ...] = (),
         version: int | None = None,
         replace_existing: bool = False,
+        queued_deliveries: dict[int, RoomDelivery] | None = None,
     ) -> bool | None:
         """Broadcast one human message with a hard first-visible experience.
 
         The cloud/local fast race and contextual quality provider start together.
         Quality is allowed to win the first-visible race when it is genuinely fast;
-        otherwise any ready fast targets are used at the soft deadline and unresolved
-        channels receive a readable original-language pending copy. Nothing cancels
-        the underlying work: existing webhook messages converge in place afterward.
+        otherwise ready targets are used at the soft deadline. Unresolved foreign
+        targets remain pending without displaying untranslated content. Existing
+        webhook messages converge in place as better results arrive.
         """
         if not room.enabled or not self.bot.guild_access_allowed(message.guild.id):
             return
@@ -206,9 +359,10 @@ class ListenerCog(commands.Cog):
         destinations = [
             member for member in members
             if member.enabled and member.channel_id != message.channel.id
+            and (queued_deliveries is None or member.channel_id in queued_deliveries)
         ]
         if not destinations:
-            return
+            return True
         resolution = await self._resolve_room_source_language(message, fallback_language)
 
         log.debug(
@@ -224,7 +378,7 @@ class ListenerCog(commands.Cog):
         emoji_task = asyncio.create_task(self.bot.app_emojis.prewarm(message.content or ""))
 
         content = message.content or ""
-        translatable = bool(content and is_translatable_message(content, self.bot.settings.passive_min_chars))
+        translatable = bool(content and is_translatable_message(content, 1))
         # Same-language views do not need a provider call or a pending translation.
         unique_targets = list(dict.fromkeys(
             member.language for member in destinations if member.language != resolution.language
@@ -232,6 +386,12 @@ class ListenerCog(commands.Cog):
         fast_job = None
         quality_task: asyncio.Task | None = None
         translations: dict = {}
+        if translatable:
+            for target in unique_targets:
+                cached = self._room_translation_cache.get((version_key, version, content, target))
+                if self._valid_room_translation(cached, target):
+                    translations[target] = cached
+            unique_targets = [target for target in unique_targets if target not in translations]
 
         if translatable and unique_targets:
             if self.bot.engine.should_refine_room_message(
@@ -311,34 +471,31 @@ class ListenerCog(commands.Cog):
             return
 
         jobs = []
+        unresolved = False
         for destination_member in destinations:
             if destination_member.channel_id == message.channel.id:
                 continue
             if translatable and destination_member.language != resolution.language:
                 result = translations.get(destination_member.language)
-                if result is None or self._translation_tier(result) <= 0:
-                    rendered = f"🌐 *Translating…*\n{content}"
-                    translated = False
-                else:
-                    rendered = result.translated
-                    translated = result.source != result.target
+                if not self._valid_room_translation(result, destination_member.language):
+                    unresolved = True
+                    continue
+                rendered = result.translated
+                translated = result.source != result.target
             else:
                 rendered = content
                 translated = False
 
             rendered = await self.bot.app_emojis.rewrite(rendered)
-            jobs.append(
-                self._safe_send_pretranslated_room_copy(
-                    message,
-                    room,
-                    destination_member,
-                    rendered=rendered,
-                    translated=translated,
-                    prepared_attachments=prepared_attachments,
-                    version=version,
-                    replace_existing=replace_existing,
-                )
-            )
+            kwargs = dict(rendered=rendered, translated=translated,
+                          prepared_attachments=prepared_attachments, version=version,
+                          replace_existing=replace_existing)
+            if queued_deliveries is not None:
+                jobs.append(self._deliver_queued_room_copy(
+                    message, room, destination_member, queued_deliveries[destination_member.channel_id], **kwargs,
+                ))
+            else:
+                jobs.append(self._safe_send_pretranslated_room_copy(message, room, destination_member, **kwargs))
 
         delivered = await asyncio.gather(*jobs)
         first_visible_ms = (time.perf_counter() - pipeline_started) * 1000.0
@@ -359,7 +516,7 @@ class ListenerCog(commands.Cog):
                 )
             )
 
-        return all(delivered) and self._room_delivery_current(version_key, version)
+        return not unresolved and all(delivered) and self._room_delivery_current(version_key, version)
 
     @staticmethod
     def _consume_background_task(task: asyncio.Task) -> None:
@@ -392,6 +549,21 @@ class ListenerCog(commands.Cog):
             return 2
         return 1
 
+    def _valid_room_translation(self, result, target: str) -> bool:
+        return bool(result is not None and self._translation_tier(result) > 0
+                    and result.target == target and result.translated.strip())
+
+    def _remember_room_results(self, message, version_key, version, results: dict) -> None:
+        if not self._room_delivery_current(version_key, version):
+            return
+        for target, result in results.items():
+            if not self._valid_room_translation(result, target):
+                continue
+            key = (version_key, version, message.content or "", target)
+            old = self._room_translation_cache.get(key)
+            if self._translation_tier(result) >= self._translation_tier(old):
+                self._room_translation_cache.set(key, result)
+
     async def _finish_room_message(
         self,
         message: discord.Message,
@@ -414,6 +586,7 @@ class ListenerCog(commands.Cog):
             log.debug("Late fast translation failed for message %s: %s", message.id, exc)
             fast_results = {}
         if fast_results and self._room_versions.get(version_key) == version:
+            self._remember_room_results(message, version_key, version, fast_results)
             await self._apply_room_translation_updates(
                 message,
                 destinations,
@@ -437,6 +610,7 @@ class ListenerCog(commands.Cog):
                 log.debug("Background quality translation failed for message %s: %s", message.id, exc)
                 refined = {}
             if refined and self._room_versions.get(version_key) == version:
+                self._remember_room_results(message, version_key, version, refined)
                 await self._apply_room_translation_updates(
                     message,
                     destinations,
@@ -472,8 +646,12 @@ class ListenerCog(commands.Cog):
                 version_key, destination_member.channel_id, destination_member.room_id, destination_member.language,
             ):
                 continue
+            if await self.bot.store.has_room_deliveries(version_key, destination_member.channel_id):
+                continue
+            if destination_member.channel_id in await self.bot.store.terminal_room_destinations(version_key):
+                continue
             result = updates.get(destination_member.language)
-            if result is None or self._translation_tier(result) <= 0:
+            if not self._valid_room_translation(result, destination_member.language):
                 continue
             previous = current.get(destination_member.language)
             if previous is not None:
@@ -589,7 +767,7 @@ class ListenerCog(commands.Cog):
         fallback_language: str,
     ) -> RoomSourceResolution:
         content = message.content or ""
-        if not content or not is_translatable_message(content, self.bot.settings.passive_min_chars):
+        if not content or not is_translatable_message(content, 1):
             return RoomSourceResolution(fallback_language, "channel_fallback")
 
         # Language ID has no useful signal for common one-token chat noise. Skip
@@ -709,6 +887,9 @@ class ListenerCog(commands.Cog):
         force_attachment_links: bool = False,
         version: int | None = None,
         replace_existing: bool = False,
+        before_send=None,
+        on_rejected=None,
+        on_accepted=None,
     ) -> bool:
         if destination_member.channel_id == message.channel.id:
             return False
@@ -793,12 +974,32 @@ class ListenerCog(commands.Cog):
                     break
                 if not self._room_delivery_current(key, version):
                     break
-                sent = await webhook.send(**kwargs)
+                if before_send is not None and not await before_send(index, len(chunks)):
+                    break
+                try:
+                    # Bound only the network request, not SQLite claim/receipt
+                    # commits. A timeout after starting a send is uncertain.
+                    if before_send is not None:
+                        async with asyncio.timeout(60):
+                            sent = await webhook.send(**kwargs)
+                    else:
+                        sent = await webhook.send(**kwargs)
+                except (discord.NotFound, discord.HTTPException) as exc:
+                    # Only an explicit rejection from the send call itself proves
+                    # that this attempt created no message. Later errors do not.
+                    if on_rejected is not None and getattr(exc, "status", None) in (400, 401, 403, 404, 413):
+                        on_rejected()
+                    raise
                 if sent is not None:
                     sent_ids.append(sent.id)
+                    if on_accepted is not None:
+                        await on_accepted(index, sent.id)
+                elif on_accepted is not None:
+                    raise RuntimeError("Discord returned no message ID for a queued send")
         except discord.NotFound as exc:
             if sent_ids:
-                await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
+                if on_accepted is None:
+                    await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
                 raise
             if retry_stale_webhook and getattr(exc, "code", None) == 10015 and self._room_delivery_current(key, version):
                 await self.bot.bridge_webhooks.invalidate(message.guild.id, destination_member.channel_id)
@@ -806,12 +1007,14 @@ class ListenerCog(commands.Cog):
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=False,
                     force_attachment_links=force_attachment_links, version=version,
-                    replace_existing=replace_existing,
+                    replace_existing=replace_existing, before_send=before_send, on_rejected=on_rejected,
+                    on_accepted=on_accepted,
                 )
             raise
         except discord.HTTPException as exc:
             if sent_ids:
-                await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
+                if on_accepted is None:
+                    await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
                 raise
             if files and not force_attachment_links and getattr(exc, "status", None) in (400, 413):
                 log.warning(
@@ -822,8 +1025,20 @@ class ListenerCog(commands.Cog):
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=retry_stale_webhook,
                     force_attachment_links=True, version=version, replace_existing=replace_existing,
+                    before_send=before_send, on_rejected=on_rejected, on_accepted=on_accepted,
                 )
             raise
+
+        if on_accepted is not None:
+            # Every returned ID is already durable. Keep it visible to deletion
+            # and edit recovery; never replace the acknowledged mapping wholesale.
+            if sent_ids and not self._room_deleted.get(key) and not self._room_delivery_current(key, version):
+                await self.bot.store.mark_pending_room_edit(*key)
+            await self._after_room_copy_delivery(
+                message, destination_member.channel_id, sent_ids, reply_preview,
+                translated=translated, version=version, room_id=room_id, language=destination_member.language,
+            )
+            return len(sent_ids) == len(chunks) and self._room_delivery_current(key, version)
 
         retained = False
         async with self._room_group_lock(key):
@@ -1406,6 +1621,17 @@ class ListenerCog(commands.Cog):
             if not self._room_delivery_current(key, version):
                 return
             members = await self.bot.store.list_translation_room_channels(room.room_id)
+            terminal = await self.bot.store.terminal_room_destinations(key)
+            queued = await self.bot.store.has_room_deliveries(key)
+            links = await self.bot.store.get_bridge_message_links(*key)
+            mapped = {link.destination_channel_id for link in links}
+            # An edit is not a new message. Never introduce historical content into
+            # newly linked channels or recreate a cancelled initial delivery.
+            members = [
+                member for member in members if member.channel_id == channel_id
+                or (member.channel_id in mapped and member.channel_id not in terminal
+                    and not await self.bot.store.has_room_deliveries(key, member.channel_id))
+            ]
             if not await self.bot.store.pending_room_edit_scope_matches(*key):
                 # A room was reconfigured since this edit was recorded. Do not
                 # replay historical text into newly linked or reassigned channels.
@@ -1414,10 +1640,13 @@ class ListenerCog(commands.Cog):
             delivered = await self._broadcast_room_message(
                 message, room, members, version=version, replace_existing=True,
             )
-            if delivered:
+            if delivered and not queued:
                 await self._discard_room_edit(key, version)
-        except discord.NotFound:
-            await self._handle_room_delete(*key)
+        except discord.NotFound as exc:
+            if getattr(exc, "code", None) == 10008:
+                await self._handle_room_delete(*key)
+            else:
+                log.warning("Could not resolve original for pending edit %s: %s", key, exc)
         except Exception:
             log.exception("Failed to refresh translation-room edit for message %s", message_id)
 
@@ -1461,8 +1690,9 @@ class ListenerCog(commands.Cog):
         self._room_deleted.set(key, True)
         self._room_versions.pop(key, None)
         async with self._room_group_lock(key):
+            unresolved_delivery = await self.bot.store.cancel_pending_room_deliveries(key)
             links = await self.bot.store.get_bridge_message_links(*key)
-            if not links and not delete_origin and not await self.bot.store.has_pending_room_deletion(*key):
+            if not links and not delete_origin and not unresolved_delivery and not await self.bot.store.has_pending_room_deletion(*key):
                 await self.bot.store.finish_pending_room_edit(*key)
                 return
             # Persist the deletion intent before Discord requests. Keep mappings until
@@ -1481,10 +1711,10 @@ class ListenerCog(commands.Cog):
                     origin_deleted = False
                     log.warning("Could not delete linked original %s in channel %s (Manage Messages required): %s",
                                 message_id, channel_id, exc)
-            if copies_deleted and origin_deleted:
+            if copies_deleted and origin_deleted and not await self.bot.store.has_room_deliveries(key):
                 await self.bot.store.finish_pending_room_deletion(*key)
             else:
-                log.warning("Room deletion remains pending for %s; restore permissions and reconnect/restart to retry", key)
+                log.warning("Room deletion remains pending for %s; automatic recovery will retry", key)
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -1494,17 +1724,39 @@ class ListenerCog(commands.Cog):
     async def on_resumed(self) -> None:
         await self._recover_room_lifecycle()
 
+    async def _room_lifecycle_loop(self) -> None:
+        await self.bot.wait_until_ready()
+        while not self.bot.is_closed():
+            await asyncio.sleep(30)
+            if not self.bot.is_ready():
+                continue
+            try:
+                await self._recover_room_lifecycle()
+            except Exception:
+                log.exception("Periodic room lifecycle recovery failed")
+
     async def _recover_room_lifecycle(self) -> None:
         async with self._room_recovery_lock:
+            await self._reconcile_room_deliveries()
             await self._retry_pending_room_deletions()
             await self._retry_pending_room_edits()
+
+    async def _reconcile_room_deliveries(self) -> None:
+        completed, retired = await self.bot.store.reconcile_room_deliveries(time.time())
+        if completed or retired:
+            log.info("Automatic room delivery recovery: %s completed, %s retired without resend", completed, retired)
+            self._room_dispatch_wake.set()
 
     async def _retry_pending_room_edits(self) -> None:
         for key in await self.bot.store.list_pending_room_edits():
             if self.bot.get_guild(key[0]) is None or not self.bot.guild_access_allowed(key[0]):
                 continue
+            if key in self._room_dispatch_jobs or await self.bot.store.has_room_deliveries(key):
+                continue
             async with self._room_group_lock(key):
                 if self._room_deleted.get(key) or not await self.bot.store.has_pending_room_edit(*key):
+                    continue
+                if key in self._room_dispatch_jobs or await self.bot.store.has_room_deliveries(key):
                     continue
                 version = self._room_versions.get(key, 0) + 1
                 self._room_versions[key] = version
