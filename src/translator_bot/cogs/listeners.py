@@ -700,6 +700,12 @@ class ListenerCog(commands.Cog):
                     version_key, destination_member.channel_id, webhook, chunks, None,
                     username=username, avatar=avatar, version=version,
                     room_id=destination_member.room_id, language=destination_member.language,
+                    send_flags={
+                        "silent": True,  # Refinement-created parts should not notify again.
+                        "suppress_embeds": bool(getattr(getattr(message, "flags", None), "suppress_embeds", False))
+                        or any(item.spoiler and attachment_fallback(item.filename, item.url, spoiler=True) in fallback_lines
+                               for item in prepared_attachments),
+                    },
                 )
                 if ids and self._room_delivery_current(version_key, version):
                     await self._after_room_copy_delivery(
@@ -1937,13 +1943,15 @@ class ListenerCog(commands.Cog):
         """
         reverse = await self.bot.store.get_bridge_origin_for_translated(payload.guild_id, payload.message_id)
         if reverse is not None:
+            if reverse.destination_channel_id != payload.channel_id:
+                return None
             links = await self.bot.store.get_bridge_message_links(
                 payload.guild_id, reverse.origin_channel_id, reverse.origin_message_id
             )
             return reverse.origin_channel_id, reverse.origin_message_id, reverse.part_index, links
 
         room = await self.bot.store.get_translation_room_for_channel(payload.guild_id, payload.channel_id)
-        if room is None:
+        if room is None or not room.enabled:
             return None
 
         links = await self.bot.store.get_bridge_message_links(
@@ -2017,13 +2025,33 @@ class ListenerCog(commands.Cog):
             links = await self.bot.store.get_bridge_message_links(*key)
             if not links:
                 return
+            room = await self.bot.store.get_translation_room_for_channel(payload.guild_id, origin_channel_id)
+            if room is None or not room.enabled:
+                return
+            members = await self.bot.store.list_translation_room_channels(room.room_id)
+            languages = {member.channel_id: member.language for member in members if member.enabled}
+
+            async def active_destination(channel_id: int) -> bool:
+                return channel_id in languages and await self._room_route_active(
+                    key, channel_id, room.room_id, languages[channel_id],
+                )
+
+            if payload.channel_id != origin_channel_id and not await active_destination(payload.channel_id):
+                return
             targets = self._reaction_targets(origin_channel_id, origin_message_id, part_index, links)
-            messages = await asyncio.gather(
+            targets = [
+                (channel_id, message_id) for channel_id, message_id in targets
+                if channel_id == origin_channel_id or await active_destination(channel_id)
+            ]
+            if len(targets) < 2:
+                return
+            fetched = await asyncio.gather(
                 *(self._fetch_room_reaction_message(channel_id, message_id) for channel_id, message_id in targets)
             )
-            messages = [message for message in messages if message is not None]
+            messages = [message for message in fetched if message is not None]
             if len(messages) < 2:
                 return
+            complete = len(messages) == len(targets)
 
             states = [(message, *self._reaction_state(message, reaction_key)) for message in messages]
             any_human_reaction = any(human_count > 0 for _, human_count, _ in states)
@@ -2032,6 +2060,15 @@ class ListenerCog(commands.Cog):
             if bot_user is None or self._room_deleted.get(key) or not self.bot.guild_access_allowed(payload.guild_id):
                 return
 
+            # Recheck membership after fetching messages and resolving the emoji.
+            # Do not use a stale remote reaction as evidence in a different room.
+            if payload.channel_id != origin_channel_id and not await active_destination(payload.channel_id):
+                return
+            for channel_id, _ in targets:
+                if channel_id != origin_channel_id and not await active_destination(channel_id):
+                    return
+            if self._room_deleted.get(key) or not self.bot.guild_access_allowed(payload.guild_id):
+                return
             jobs = []
             for message, human_count, bot_has in states:
                 # A single bot identity cannot reproduce cross-channel per-user
@@ -2041,7 +2078,7 @@ class ListenerCog(commands.Cog):
                 # remove the bot duplicate so the displayed local count stays honest.
                 if any_human_reaction and human_count == 0 and not bot_has:
                     jobs.append(message.add_reaction(reaction_token))
-                elif bot_has and (not any_human_reaction or human_count > 0):
+                elif bot_has and (human_count > 0 or (complete and not any_human_reaction)):
                     jobs.append(message.remove_reaction(reaction_token, bot_user))
 
             if jobs:

@@ -47,6 +47,7 @@ def isolated_listener():
     selected = {
         "_send_pretranslated_room_copy", "_files_from_prepared", "_translation_tier",
         "_apply_room_translation_updates", "_refresh_room_reply_preview", "_room_reply_preview", "_translated_reply_url",
+        "_sync_room_reaction", "_reaction_targets", "_reaction_state",
         "_send_room_copy", "_room_group_lock", "_room_delivery_current",
         "_handle_room_delete", "_delete_room_group", "_delete_room_webhook_messages",
         "_delete_all_room_copies", "_delete_bulk_room_copies",
@@ -149,6 +150,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_deleted = TTLCache(100, 3600)
         self.cog._room_internal_deletes = TTLCache(100, 600)
         self.cog._room_locks = WeakValueDictionary()
+        self.cog._reaction_locks = WeakValueDictionary()
         self.cog._room_recovery_lock = asyncio.Lock()
         self.cog._room_delivery_locks = WeakValueDictionary()
         self.cog._room_translation_cache = TTLCache(100, 180)
@@ -1312,3 +1314,69 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             metric="room_final_quality", pipeline_started=0,
         )
         self.webhook.edit_message.assert_not_awaited()
+
+    def _reaction_fixture(self):
+        links = [SimpleNamespace(destination_channel_id=20, translated_message_id=501, part_index=0),
+                 SimpleNamespace(destination_channel_id=30, translated_message_id=502, part_index=0)]
+        self.store.get_bridge_message_links.return_value = links
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True, room_id=1))
+        self.store.list_translation_room_channels = AsyncMock(return_value=[
+            SimpleNamespace(channel_id=cid, language=lang, enabled=True)
+            for cid, lang in ((10, "en"), (20, "ko"), (30, "es"))
+        ])
+        self.cog._resolve_room_reaction_origin = AsyncMock(return_value=(10, 100, 0, links))
+        self.bot.user = SimpleNamespace(id=999)
+        self.bot.app_emojis.reaction_key = str
+        self.bot.app_emojis.reaction_token = AsyncMock(return_value="👍")
+        payload = SimpleNamespace(guild_id=1, channel_id=10, message_id=100, emoji="👍")
+        messages = {cid: SimpleNamespace(reactions=[], add_reaction=AsyncMock(), remove_reaction=AsyncMock())
+                    for cid in (10, 20, 30)}
+        self.cog._fetch_room_reaction_message = AsyncMock(side_effect=lambda channel, _: messages[channel])
+        return payload, messages
+
+    async def test_reaction_never_reaches_unlinked_destination(self):
+        payload, messages = self._reaction_fixture()
+        messages[10].reactions = [SimpleNamespace(emoji="👍", count=1, me=False)]
+        self.store.room_route_active.side_effect = lambda guild, src, dst, room, language: dst != 30
+        await self.cog._sync_room_reaction(payload)
+        messages[20].add_reaction.assert_awaited_once_with("👍")
+        messages[30].add_reaction.assert_not_awaited()
+        self.assertNotIn((30, 502), [call.args for call in self.cog._fetch_room_reaction_message.await_args_list])
+
+    async def test_reaction_from_unlinked_copy_cannot_affect_original(self):
+        payload, messages = self._reaction_fixture()
+        payload.channel_id = 30
+        payload.message_id = 502
+        self.store.room_route_active.return_value = False
+        await self.cog._sync_room_reaction(payload)
+        self.cog._fetch_room_reaction_message.assert_not_awaited()
+        messages[10].add_reaction.assert_not_awaited()
+
+    async def test_unavailable_view_does_not_cause_false_reaction_removal(self):
+        payload, messages = self._reaction_fixture()
+        messages[20].reactions = [SimpleNamespace(emoji="👍", count=1, me=True)]
+        self.cog._fetch_room_reaction_message.side_effect = lambda channel, _: None if channel == 30 else messages[channel]
+        await self.cog._sync_room_reaction(payload)
+        messages[20].remove_reaction.assert_not_awaited()
+
+    async def test_media_only_broadcast_waits_for_bounded_attachment_preparation(self):
+        from unittest.mock import Mock
+        self.message.content = ""
+        self.message.attachments = [SimpleNamespace()]
+        prepared = (PreparedAttachment("image.png", False, "https://cdn.example/image.png", b"image"),)
+        room = SimpleNamespace(enabled=True, primary_channel_id=10, primary_language="en")
+        members = [SimpleNamespace(channel_id=10, language="en", enabled=True),
+                   SimpleNamespace(channel_id=20, language="ko", enabled=True)]
+        self.bot.app_emojis.prewarm = AsyncMock()
+        self.cog._resolve_room_source_language = AsyncMock(return_value=SimpleNamespace(
+            language="en", method="test", confidence=None, margin=None,
+        ))
+        async def prepare(message):
+            await asyncio.sleep(0)
+            return prepared
+        self.cog._prepare_room_attachments = AsyncMock(side_effect=prepare)
+        self.cog._safe_send_pretranslated_room_copy = AsyncMock(return_value=True)
+        self.bot.engine.start_translate_many_fast = Mock()
+        self.assertTrue(await self.cog._broadcast_room_message(self.message, room, members))
+        self.assertEqual(self.cog._safe_send_pretranslated_room_copy.await_args.kwargs["prepared_attachments"], prepared)
+        self.bot.engine.start_translate_many_fast.assert_not_called()
