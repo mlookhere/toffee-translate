@@ -52,7 +52,7 @@ def isolated_listener():
         "_delete_mapped_room_copies", "_retry_pending_room_deletions", "on_raw_message_edit",
         "_broadcast_room_message", "_consume_background_task", "_attachment_link_fallbacks",
         "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
-        "_discard_room_edit", "_recover_room_lifecycle", "on_resumed",
+        "_discard_room_edit", "_recover_room_lifecycle", "on_resumed", "_room_route_active",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
@@ -93,6 +93,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             replace_bridge_message_links=AsyncMock(),
             record_usage=AsyncMock(),
             get_guild=AsyncMock(return_value=SimpleNamespace(enabled=True)),
+            room_route_active=AsyncMock(return_value=True),
             get_bridge_origin_for_translated=AsyncMock(return_value=None),
             get_bridge_message_links=AsyncMock(return_value=[]),
             delete_bridge_message_links=AsyncMock(),
@@ -134,7 +135,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             author=SimpleNamespace(name="nippytime", display_name="nippytime", display_avatar=SimpleNamespace(url="https://cdn.example/avatar.png")),
             content="Original text", attachments=[], stickers=[], reference=None,
         )
-        self.member = SimpleNamespace(channel_id=20, language="ko")
+        self.member = SimpleNamespace(channel_id=20, language="ko", room_id=1)
         self.cog._room_reply_preview = AsyncMock(return_value=None)
 
     async def test_initial_message_is_native_webhook_text_with_link_preview(self):
@@ -715,3 +716,32 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.webhook.edit_message.assert_awaited_once_with(
             501, content="New", allowed_mentions=None, attachments=[],
         )
+
+    async def test_removed_destination_is_rejected_before_delivery(self):
+        self.store.room_route_active.return_value = False
+        result = await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Do not disclose", translated=False,
+            prepared_attachments=(),
+        )
+        self.assertFalse(result)
+        self.webhook.send.assert_not_awaited()
+        self.store.room_route_active.assert_awaited_once_with(1, 10, 20, 1, "ko")
+
+    async def test_unlinked_destination_cannot_receive_background_refinement(self):
+        self.cog._room_versions[(1, 10, 100)] = 1
+        self.store.room_route_active.return_value = False
+        result = SimpleNamespace(translated="Old translation", source="en", target="ko", engine="google nmt")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(), version_key=(1, 10, 100), version=1,
+            metric="room_final_quality", pipeline_started=0,
+        )
+        self.webhook.edit_message.assert_not_awaited()
+
+    async def test_route_removed_during_preparation_prevents_send(self):
+        self.store.room_route_active.side_effect = [True, False, False]
+        self.assertFalse(await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Do not disclose", translated=False,
+            prepared_attachments=(),
+        ))
+        self.webhook.send.assert_not_awaited()

@@ -468,6 +468,10 @@ class ListenerCog(commands.Cog):
                 return
             if destination_member.channel_id == message.channel.id:
                 continue
+            if not await self._room_route_active(
+                version_key, destination_member.channel_id, destination_member.room_id, destination_member.language,
+            ):
+                continue
             result = updates.get(destination_member.language)
             if result is None or self._translation_tier(result) <= 0:
                 continue
@@ -507,11 +511,13 @@ class ListenerCog(commands.Cog):
                 ids = await self._edit_existing_room_copy(
                     version_key, destination_member.channel_id, webhook, chunks, None,
                     username=username, avatar=avatar, version=version,
+                    room_id=destination_member.room_id, language=destination_member.language,
                 )
                 if ids and self._room_delivery_current(version_key, version):
                     await self._after_room_copy_delivery(
                         message, destination_member.channel_id, ids, reply_preview,
                         translated=False, version=version,
+                        room_id=destination_member.room_id, language=destination_member.language,
                     )
                     edited += 1
             except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
@@ -527,6 +533,14 @@ class ListenerCog(commands.Cog):
                 "%s updated %d translated view(s) for message %s in %.0f ms total",
                 metric, edited, message.id, elapsed_ms,
             )
+
+    async def _room_route_active(
+        self, key: tuple[int, int, int], destination_channel_id: int,
+        room_id: int, language: str,
+    ) -> bool:
+        return self.bot.guild_access_allowed(key[0]) and await self.bot.store.room_route_active(
+            key[0], key[1], destination_channel_id, room_id, language,
+        )
 
     async def _safe_send_pretranslated_room_copy(
         self,
@@ -699,7 +713,10 @@ class ListenerCog(commands.Cog):
         if destination_member.channel_id == message.channel.id:
             return False
         key = (message.guild.id, message.channel.id, message.id)
-        if not self._room_delivery_current(key, version):
+        room_id = destination_member.room_id
+        if not self._room_delivery_current(key, version) or not await self._room_route_active(
+            key, destination_member.channel_id, room_id, destination_member.language,
+        ):
             return False
         destination = self.bot.get_channel(destination_member.channel_id)
         if destination is None:
@@ -736,6 +753,7 @@ class ListenerCog(commands.Cog):
                 existing_ids = await self._edit_existing_room_copy(
                     key, destination_member.channel_id, webhook, chunks, files,
                     username=username, avatar=avatar, version=version,
+                    room_id=room_id, language=destination_member.language,
                 )
             except discord.NotFound:
                 raise
@@ -753,6 +771,7 @@ class ListenerCog(commands.Cog):
                 await self._after_room_copy_delivery(
                     message, destination_member.channel_id, existing_ids, reply_preview,
                     translated=translated, version=version,
+                    room_id=room_id, language=destination_member.language,
                 )
                 return bool(existing_ids) and self.bot.guild_access_allowed(key[0]) and self._room_delivery_current(key, version)
 
@@ -769,7 +788,9 @@ class ListenerCog(commands.Cog):
                 if index == 0:
                     if files:
                         kwargs["files"] = files
-                if not self.bot.guild_access_allowed(message.guild.id) or not self._room_delivery_current(key, version):
+                if not await self._room_route_active(key, destination_member.channel_id, room_id, destination_member.language):
+                    break
+                if not self._room_delivery_current(key, version):
                     break
                 sent = await webhook.send(**kwargs)
                 if sent is not None:
@@ -803,7 +824,7 @@ class ListenerCog(commands.Cog):
 
         retained = False
         async with self._room_group_lock(key):
-            allowed = self.bot.guild_access_allowed(key[0])
+            allowed = await self._room_route_active(key, destination_member.channel_id, room_id, destination_member.language)
             current = allowed and self._room_delivery_current(key, version)
             if current and sent_ids:
                 await self.bot.store.replace_bridge_message_links(
@@ -837,13 +858,14 @@ class ListenerCog(commands.Cog):
         await self._after_room_copy_delivery(
             message, destination_member.channel_id, sent_ids, reply_preview,
             translated=translated, version=version,
+            room_id=room_id, language=destination_member.language,
         )
         return len(sent_ids) == len(chunks) and self.bot.guild_access_allowed(key[0]) and self._room_delivery_current(key, version)
 
     async def _edit_existing_room_copy(
         self, key: tuple[int, int, int], destination_channel_id: int, webhook,
         chunks: list[str], files: list[discord.File] | None, *, username: str, avatar,
-        version: int | None,
+        version: int | None, room_id: int, language: str,
     ) -> list[int] | None:
         """Reuse existing message IDs; only add/remove parts when the chunk count changes."""
         async with self._room_group_lock(key):
@@ -858,8 +880,10 @@ class ListenerCog(commands.Cog):
             updated_ids = ids.copy()
             try:
                 for index, piece in enumerate(chunks):
-                    if not self.bot.guild_access_allowed(key[0]) or not self._room_delivery_current(key, version):
-                        break
+                    if not await self._room_route_active(key, destination_channel_id, room_id, language):
+                        return []
+                    if not self._room_delivery_current(key, version):
+                        return []
                     kwargs = {"content": piece or None, "allowed_mentions": discord.AllowedMentions.none()}
                     if index < len(ids):
                         if index == 0 and files is not None:
@@ -892,6 +916,7 @@ class ListenerCog(commands.Cog):
     async def _after_room_copy_delivery(
         self, message: discord.Message, destination_channel_id: int, sent_ids: list[int],
         reply_preview: ReplyPreview | None, *, translated: bool, version: int | None,
+        room_id: int, language: str,
     ) -> None:
         key = (message.guild.id, message.channel.id, message.id)
         # A destination can be deleted before the send response is mapped.
@@ -909,6 +934,7 @@ class ListenerCog(commands.Cog):
             self._spawn(
                 self._refresh_room_reply_preview(
                     message, destination_channel_id, sent_ids[0], reply_preview, version=version,
+                    room_id=room_id, language=language,
                 )
             )
         if translated:
@@ -1038,7 +1064,8 @@ class ListenerCog(commands.Cog):
         if reply_preview is not None and sent_ids:
             self._spawn(
                 self._refresh_room_reply_preview(
-                    message, destination_member.channel_id, sent_ids[0], reply_preview
+                    message, destination_member.channel_id, sent_ids[0], reply_preview,
+                    room_id=destination_member.room_id, language=destination_member.language,
                 )
             )
         if translated:
@@ -1176,6 +1203,8 @@ class ListenerCog(commands.Cog):
         initial_preview: ReplyPreview,
         *,
         version: int | None = None,
+        room_id: int | None = None,
+        language: str | None = None,
     ) -> None:
         version_key = (message.guild.id, message.channel.id, message.id)
         if version is None:
@@ -1212,6 +1241,10 @@ class ListenerCog(commands.Cog):
                     if not self._room_delivery_current(version_key, version):
                         return
                     if updated_content != current_message.content and len(updated_content) <= 2000:
+                        if not await self._room_route_active(version_key, destination_channel_id, room_id, language):
+                            return
+                        if not self._room_delivery_current(version_key, version):
+                            return
                         await webhook.edit_message(
                             copy_id, content=updated_content, allowed_mentions=discord.AllowedMentions.none()
                         )

@@ -127,6 +127,22 @@ class LocalStoreTests(unittest.TestCase):
             reopened.finish_pending_room_edit_sync(1, 10, 101)
             self.assertEqual(reopened.list_pending_room_edits_sync(), [])
 
+    def test_live_route_rejects_unlinked_reassigned_or_changed_language(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            self.assertTrue(store.room_route_active_sync(1, 10, 20, room.room_id, "ko"))
+            self.assertFalse(store.room_route_active_sync(1, 10, 10, room.room_id, "en"))
+            self.assertFalse(store.room_route_active_sync(2, 10, 20, room.room_id, "ko"))
+            store.set_translation_room_channel_language_sync(1, 20, "es")
+            self.assertFalse(store.room_route_active_sync(1, 10, 20, room.room_id, "ko"))
+            self.assertTrue(store.room_route_active_sync(1, 10, 20, room.room_id, "es"))
+            store.remove_translation_room_channel_sync(1, 20)
+            other = store.link_translation_channel_sync(1, 30, 20, "es", 99)
+            self.assertFalse(store.room_route_active_sync(1, 10, 20, room.room_id, "es"))
+            self.assertTrue(store.room_route_active_sync(1, 30, 20, other.room_id, "es"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -519,6 +519,28 @@ class LocalStore:
             ).fetchone()
         return _room_from_sqlite(row) if row else None
 
+    def room_route_active_sync(
+        self, guild_id: int, origin_channel_id: int, destination_channel_id: int,
+        room_id: int, language: str,
+    ) -> bool:
+        """Read current membership, never the routing cache, before a Discord mutation."""
+        if origin_channel_id == destination_channel_id:
+            return False
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                SELECT 1 FROM translation_rooms r
+                JOIN translation_room_channels src ON src.room_id=r.room_id
+                JOIN translation_room_channels dst ON dst.room_id=r.room_id
+                LEFT JOIN guild_settings g ON g.guild_id=r.guild_id
+                WHERE r.room_id=? AND r.guild_id=? AND r.enabled=1
+                  AND src.guild_id=r.guild_id AND src.channel_id=? AND src.enabled=1
+                  AND dst.guild_id=r.guild_id AND dst.channel_id=? AND dst.enabled=1
+                  AND dst.language=? AND COALESCE(g.enabled, 1)=1
+                """,
+                (room_id, guild_id, origin_channel_id, destination_channel_id, language),
+            ).fetchone() is not None
+
     def get_translation_room_sync(self, room_id: int) -> TranslationRoom | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM translation_rooms WHERE room_id=?", (room_id,)).fetchone()
@@ -1002,6 +1024,15 @@ class StateStore:
         value = await asyncio.to_thread(self.local.get_translation_room_for_channel_sync, guild_id, channel_id)
         self.room_cache.set(key, value if value else False)
         return value
+
+    async def room_route_active(
+        self, guild_id: int, origin_channel_id: int, destination_channel_id: int,
+        room_id: int, language: str,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self.local.room_route_active_sync, guild_id, origin_channel_id,
+            destination_channel_id, room_id, language,
+        )
 
     async def list_translation_room_channels(self, room_id: int) -> list[TranslationRoomChannel]:
         return await asyncio.to_thread(self.local.list_translation_room_channels_sync, room_id)
