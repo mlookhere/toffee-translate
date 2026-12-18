@@ -114,3 +114,12 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.replace_bridge_message_links_sync(*delivery.key, [501])
         self.assertTrue(self.store.finish_mapped_room_delivery_sync(delivery.key))
         self.assertEqual([d.destination_channel_id for d in self.store.list_room_deliveries_sync()], [30])
+
+    def test_disabled_guild_does_not_fill_ready_head_limit(self):
+        from translator_bot.db import GuildSettings
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        self.store.link_translation_channel_sync(2, 110, 120, "ko", 99)
+        self.store.enqueue_room_deliveries_sync(2, 110, 101)
+        self.store.upsert_guild_sync(GuildSettings(guild_id=1, enabled=False))
+        ready = self.store.ready_room_deliveries_sync(0, limit=1)
+        self.assertEqual([delivery.guild_id for delivery in ready], [2])

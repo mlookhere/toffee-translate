@@ -61,6 +61,7 @@ class ListenerCog(commands.Cog):
         self._room_dispatch_task: asyncio.Task | None = None
         self._room_dispatch_jobs: dict[tuple[int, int, int], asyncio.Task] = {}
         self._room_dispatch_inputs = TTLCache(512, 60)
+        self._room_translation_cache = TTLCache(1024, 180)
         self._room_delivery_locks: WeakValueDictionary[tuple[int, int, int, int], asyncio.Lock] = WeakValueDictionary()
 
     def _room_group_lock(self, key: tuple[int, int, int]) -> asyncio.Lock:
@@ -253,10 +254,10 @@ class ListenerCog(commands.Cog):
         key = delivery.key
         lock = self._room_delivery_locks.setdefault(key, asyncio.Lock())
         claim = None
-        attempts = 0
+        possibly_sent = 0
 
         async def before_send() -> bool:
-            nonlocal claim, attempts
+            nonlocal claim, possibly_sent
             if not self._room_delivery_current(key[:3], kwargs.get("version")):
                 return False
             if claim is None:
@@ -265,13 +266,17 @@ class ListenerCog(commands.Cog):
                 return False
             if not self._room_delivery_current(key[:3], kwargs.get("version")):
                 return False
-            attempts += 1
+            possibly_sent += 1
             return True
+
+        def on_rejected() -> None:
+            nonlocal possibly_sent
+            possibly_sent -= 1
 
         async with lock:
             try:
                 delivered = await self._send_pretranslated_room_copy(
-                    message, room, member, before_send=before_send, **kwargs,
+                    message, room, member, before_send=before_send, on_rejected=on_rejected, **kwargs,
                 )
                 if delivered and claim is not None:
                     if await self.bot.store.finish_mapped_room_delivery(key):
@@ -280,19 +285,14 @@ class ListenerCog(commands.Cog):
                 # Startup recovery quarantines any sending row after interruption.
                 raise
             except discord.HTTPException as exc:
-                if claim is not None and attempts == 1 and getattr(exc, "status", None) in (400, 401, 403, 404, 413):
-                    if getattr(exc, "code", None) == 10015:
-                        await self.bot.bridge_webhooks.invalidate(key[0], key[3])
-                    await self.bot.store.retry_room_delivery(key, time.time() + 2)
-                    return False
                 log.warning("Queued Discord delivery failed for %s: %s", key, exc)
             except Exception:
                 log.exception("Queued room delivery failed for %s", key)
             if claim is not None:
-                if attempts:
+                if possibly_sent:
                     await self.bot.store.mark_room_delivery_uncertain(key)
                 else:
-                    await self.bot.store.retry_room_delivery(key, time.time() + 1)
+                    await self.bot.store.retry_room_delivery(key, time.time() + min(60, 2 ** min(claim.attempts, 6)))
             return False
 
     async def _broadcast_room_message(
@@ -356,7 +356,7 @@ class ListenerCog(commands.Cog):
         emoji_task = asyncio.create_task(self.bot.app_emojis.prewarm(message.content or ""))
 
         content = message.content or ""
-        translatable = bool(content and is_translatable_message(content, self.bot.settings.passive_min_chars))
+        translatable = bool(content and is_translatable_message(content, 1))
         # Same-language views do not need a provider call or a pending translation.
         unique_targets = list(dict.fromkeys(
             member.language for member in destinations if member.language != resolution.language
@@ -364,6 +364,12 @@ class ListenerCog(commands.Cog):
         fast_job = None
         quality_task: asyncio.Task | None = None
         translations: dict = {}
+        if translatable:
+            for target in unique_targets:
+                cached = self._room_translation_cache.get((version_key, version, content, target))
+                if self._valid_room_translation(cached, target):
+                    translations[target] = cached
+            unique_targets = [target for target in unique_targets if target not in translations]
 
         if translatable and unique_targets:
             if self.bot.engine.should_refine_room_message(
@@ -449,8 +455,7 @@ class ListenerCog(commands.Cog):
                 continue
             if translatable and destination_member.language != resolution.language:
                 result = translations.get(destination_member.language)
-                if (result is None or self._translation_tier(result) <= 0
-                        or result.target != destination_member.language or not result.translated.strip()):
+                if not self._valid_room_translation(result, destination_member.language):
                     unresolved = True
                     continue
                 rendered = result.translated
@@ -522,6 +527,21 @@ class ListenerCog(commands.Cog):
             return 2
         return 1
 
+    def _valid_room_translation(self, result, target: str) -> bool:
+        return bool(result is not None and self._translation_tier(result) > 0
+                    and result.target == target and result.translated.strip())
+
+    def _remember_room_results(self, message, version_key, version, results: dict) -> None:
+        if not self._room_delivery_current(version_key, version):
+            return
+        for target, result in results.items():
+            if not self._valid_room_translation(result, target):
+                continue
+            key = (version_key, version, message.content or "", target)
+            old = self._room_translation_cache.get(key)
+            if self._translation_tier(result) >= self._translation_tier(old):
+                self._room_translation_cache.set(key, result)
+
     async def _finish_room_message(
         self,
         message: discord.Message,
@@ -544,6 +564,7 @@ class ListenerCog(commands.Cog):
             log.debug("Late fast translation failed for message %s: %s", message.id, exc)
             fast_results = {}
         if fast_results and self._room_versions.get(version_key) == version:
+            self._remember_room_results(message, version_key, version, fast_results)
             await self._apply_room_translation_updates(
                 message,
                 destinations,
@@ -567,6 +588,7 @@ class ListenerCog(commands.Cog):
                 log.debug("Background quality translation failed for message %s: %s", message.id, exc)
                 refined = {}
             if refined and self._room_versions.get(version_key) == version:
+                self._remember_room_results(message, version_key, version, refined)
                 await self._apply_room_translation_updates(
                     message,
                     destinations,
@@ -605,8 +627,7 @@ class ListenerCog(commands.Cog):
             if await self.bot.store.has_room_deliveries(version_key, destination_member.channel_id):
                 continue
             result = updates.get(destination_member.language)
-            if (result is None or self._translation_tier(result) <= 0
-                    or result.target != destination_member.language or not result.translated.strip()):
+            if not self._valid_room_translation(result, destination_member.language):
                 continue
             previous = current.get(destination_member.language)
             if previous is not None:
@@ -722,7 +743,7 @@ class ListenerCog(commands.Cog):
         fallback_language: str,
     ) -> RoomSourceResolution:
         content = message.content or ""
-        if not content or not is_translatable_message(content, self.bot.settings.passive_min_chars):
+        if not content or not is_translatable_message(content, 1):
             return RoomSourceResolution(fallback_language, "channel_fallback")
 
         # Language ID has no useful signal for common one-token chat noise. Skip
@@ -843,6 +864,7 @@ class ListenerCog(commands.Cog):
         version: int | None = None,
         replace_existing: bool = False,
         before_send=None,
+        on_rejected=None,
     ) -> bool:
         if destination_member.channel_id == message.channel.id:
             return False
@@ -929,7 +951,14 @@ class ListenerCog(commands.Cog):
                     break
                 if before_send is not None and not await before_send():
                     break
-                sent = await webhook.send(**kwargs)
+                try:
+                    sent = await webhook.send(**kwargs)
+                except (discord.NotFound, discord.HTTPException) as exc:
+                    # Only an explicit rejection from the send call itself proves
+                    # that this attempt created no message. Later errors do not.
+                    if on_rejected is not None and getattr(exc, "status", None) in (400, 401, 403, 404, 413):
+                        on_rejected()
+                    raise
                 if sent is not None:
                     sent_ids.append(sent.id)
         except discord.NotFound as exc:
@@ -942,7 +971,7 @@ class ListenerCog(commands.Cog):
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=False,
                     force_attachment_links=force_attachment_links, version=version,
-                    replace_existing=replace_existing, before_send=before_send,
+                    replace_existing=replace_existing, before_send=before_send, on_rejected=on_rejected,
                 )
             raise
         except discord.HTTPException as exc:
@@ -958,7 +987,7 @@ class ListenerCog(commands.Cog):
                     message, room, destination_member, rendered=rendered, translated=translated,
                     prepared_attachments=prepared_attachments, retry_stale_webhook=retry_stale_webhook,
                     force_attachment_links=True, version=version, replace_existing=replace_existing,
-                    before_send=before_send,
+                    before_send=before_send, on_rejected=on_rejected,
                 )
             raise
 

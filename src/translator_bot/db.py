@@ -772,6 +772,9 @@ class LocalStore:
                 """
                 SELECT q.* FROM room_delivery_outbox q
                 WHERE q.state='pending' AND q.available_at<=?
+                  AND NOT EXISTS (SELECT 1 FROM developer_guild_controls c WHERE c.guild_id=q.guild_id)
+                  AND NOT EXISTS (SELECT 1 FROM guild_settings g WHERE g.guild_id=q.guild_id AND g.enabled=0)
+                  AND NOT EXISTS (SELECT 1 FROM translation_rooms r WHERE r.room_id=q.room_id AND r.enabled=0)
                   AND NOT EXISTS (
                       SELECT 1 FROM room_delivery_outbox older
                       WHERE older.guild_id=q.guild_id AND older.destination_channel_id=q.destination_channel_id
