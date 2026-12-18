@@ -147,6 +147,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_delivery_locks = WeakValueDictionary()
         self.cog._room_translation_cache = TTLCache(100, 180)
         self.cog._room_dispatch_inputs = TTLCache(100, 60)
+        self.cog._room_dispatch_jobs = {}
         # The reply refresh is exercised separately; don't leave a sleeping task here.
         self.cog._spawn = lambda coroutine: coroutine.close()
         self.message = SimpleNamespace(
@@ -1091,3 +1092,13 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.prepare_room_delivery_parts.assert_awaited_once_with(delivery.key, 2)
         self.store.acknowledge_room_delivery_part.assert_awaited_with(delivery.key, 1, 502)
         self.store.replace_bridge_message_links.assert_not_awaited()
+
+    async def test_recovery_does_not_invalidate_active_initial_dispatch(self):
+        key = (1, 10, 100)
+        self.store.list_pending_room_edits.return_value = [key]
+        self.cog._room_versions[key] = 2
+        self.cog._room_dispatch_jobs[key] = object()
+        self.cog._refresh_room_message = AsyncMock()
+        await self.cog._retry_pending_room_edits()
+        self.cog._refresh_room_message.assert_not_awaited()
+        self.assertEqual(self.cog._room_versions[key], 2)

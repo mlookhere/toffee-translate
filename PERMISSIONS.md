@@ -54,3 +54,5 @@ Room recovery checks current linked-channel membership and destination language;
 Historical webhook recovery uses existing Manage Webhooks, Read Message History and Manage Messages grants. If a previous webhook no longer exists, a confirmed surviving copy may need replacement; its Discord ID, timestamp and reactions cannot be retained in that case. No new permission is required.
 
 M2 durable delivery uses existing Read Message History to retrieve original messages after restart, Manage Webhooks and existing delivery permissions. No additional grants are required. Uncertain sends are deliberately held for reconciliation rather than reposted blindly.
+
+M2 recovery commands `/mirror delivery-status` and `/mirror delivery-resolve` are private, current-channel-only operations requiring the existing operator Manage Server permission. No additional bot permission or installation scope is needed. An uncertain retry is only permitted with zero acknowledged message IDs, unchanged route, and no pending deletion. Operators must verify the actual destination first; release preserves known mappings and does not resend.

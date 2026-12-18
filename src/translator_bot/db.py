@@ -1044,6 +1044,64 @@ class LocalStore:
         with self._connect() as conn:
             return conn.execute("UPDATE room_delivery_outbox SET state='uncertain' WHERE state='sending'").rowcount
 
+    def list_uncertain_room_deliveries_sync(self, guild_id: int, destination_channel_id: int) -> list[RoomDelivery]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM room_delivery_outbox WHERE guild_id=? AND destination_channel_id=?
+                  AND state='uncertain' ORDER BY origin_message_id LIMIT 10
+                """, (guild_id, destination_channel_id),
+            ).fetchall()
+            return [RoomDelivery(**dict(row)) for row in rows]
+
+    def resolve_uncertain_room_delivery_sync(
+        self, guild_id: int, destination_channel_id: int, origin_message_id: int, action: str,
+    ) -> bool:
+        """Explicit operator decision only. Never infer an unreturned Discord ID."""
+        if action not in ("release", "retry"):
+            raise ValueError("Unknown recovery action.")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT * FROM room_delivery_outbox WHERE guild_id=? AND destination_channel_id=?
+                  AND origin_message_id=? AND state='uncertain'
+                """, (guild_id, destination_channel_id, origin_message_id),
+            ).fetchone()
+            if row is None:
+                return False
+            delivery = RoomDelivery(**dict(row))
+            if action == "retry":
+                if not self._delivery_scope_matches(conn, delivery):
+                    return False
+                if conn.execute(
+                    """
+                    SELECT 1 FROM bridge_message_links WHERE guild_id=? AND origin_channel_id=?
+                      AND origin_message_id=? AND destination_channel_id=?
+                    UNION ALL
+                    SELECT 1 FROM pending_room_deletions WHERE guild_id=? AND origin_channel_id=?
+                      AND origin_message_id=?
+                    LIMIT 1
+                    """, (*delivery.key, *delivery.key[:3]),
+                ).fetchone():
+                    return False
+                conn.execute(
+                    """
+                    UPDATE room_delivery_outbox SET state='pending', expected_parts=0, available_at=0
+                    WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=? AND destination_channel_id=?
+                    """, delivery.key,
+                )
+            else:
+                # Keep acknowledged mappings, including partial deliveries. Release
+                # does not itself send, edit, delete or assert a successful delivery.
+                conn.execute(
+                    """
+                    DELETE FROM room_delivery_outbox WHERE guild_id=? AND origin_channel_id=?
+                      AND origin_message_id=? AND destination_channel_id=?
+                    """, delivery.key,
+                )
+            return True
+
     def confirm_room_delivery_sync(self, key: tuple[int, int, int, int], translated_ids: list[int]) -> bool:
         """Atomically map verified Discord IDs and finish the claim; never infer success."""
         if not translated_ids or len(set(translated_ids)) != len(translated_ids):
@@ -1571,6 +1629,16 @@ class StateStore:
 
     async def recover_room_delivery_claims(self) -> int:
         return await asyncio.to_thread(self.local.recover_room_delivery_claims_sync)
+
+    async def list_uncertain_room_deliveries(self, guild_id: int, destination_channel_id: int) -> list[RoomDelivery]:
+        return await asyncio.to_thread(self.local.list_uncertain_room_deliveries_sync, guild_id, destination_channel_id)
+
+    async def resolve_uncertain_room_delivery(
+        self, guild_id: int, destination_channel_id: int, origin_message_id: int, action: str,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self.local.resolve_uncertain_room_delivery_sync, guild_id, destination_channel_id, origin_message_id, action,
+        )
 
     async def confirm_room_delivery(self, key: tuple[int, int, int, int], translated_ids: list[int]) -> bool:
         return await asyncio.to_thread(self.local.confirm_room_delivery_sync, key, translated_ids)

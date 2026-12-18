@@ -59,6 +59,7 @@ class ListenerCog(commands.Cog):
         self._room_recovery_lock = asyncio.Lock()
         self._room_dispatch_wake = asyncio.Event()
         self._room_dispatch_task: asyncio.Task | None = None
+        self._room_lifecycle_task: asyncio.Task | None = None
         self._room_dispatch_jobs: dict[tuple[int, int, int], asyncio.Task] = {}
         self._room_dispatch_inputs = TTLCache(512, 60)
         self._room_translation_cache = TTLCache(1024, 180)
@@ -92,10 +93,13 @@ class ListenerCog(commands.Cog):
             if delivery.state == "uncertain":
                 await self.bot.store.finish_mapped_room_delivery(delivery.key)
         self._room_dispatch_task = asyncio.create_task(self._room_dispatch_loop())
+        self._room_lifecycle_task = asyncio.create_task(self._room_lifecycle_loop())
 
     def cog_unload(self) -> None:
         if self._room_dispatch_task is not None:
             self._room_dispatch_task.cancel()
+        if self._room_lifecycle_task is not None:
+            self._room_lifecycle_task.cancel()
         for task in (*self._tasks, *self._room_dispatch_jobs.values()):
             task.cancel()
 
@@ -302,7 +306,10 @@ class ListenerCog(commands.Cog):
                 log.exception("Queued room delivery failed for %s", key)
             if claim is not None:
                 if possibly_sent:
-                    await self.bot.store.mark_room_delivery_uncertain(key)
+                    async with self._room_group_lock(key[:3]):
+                        if await self.bot.store.finish_mapped_room_delivery(key):
+                            return False
+                        await self.bot.store.mark_room_delivery_uncertain(key)
                 else:
                     if not await self.bot.store.retry_room_delivery(key, time.time() + min(60, 2 ** min(claim.attempts, 6))):
                         await self.bot.store.mark_room_delivery_uncertain(key)
@@ -1703,6 +1710,17 @@ class ListenerCog(commands.Cog):
     async def on_resumed(self) -> None:
         await self._recover_room_lifecycle()
 
+    async def _room_lifecycle_loop(self) -> None:
+        await self.bot.wait_until_ready()
+        while not self.bot.is_closed():
+            await asyncio.sleep(30)
+            if not self.bot.is_ready():
+                continue
+            try:
+                await self._recover_room_lifecycle()
+            except Exception:
+                log.exception("Periodic room lifecycle recovery failed")
+
     async def _recover_room_lifecycle(self) -> None:
         async with self._room_recovery_lock:
             await self._retry_pending_room_deletions()
@@ -1712,8 +1730,12 @@ class ListenerCog(commands.Cog):
         for key in await self.bot.store.list_pending_room_edits():
             if self.bot.get_guild(key[0]) is None or not self.bot.guild_access_allowed(key[0]):
                 continue
+            if key in self._room_dispatch_jobs or await self.bot.store.has_room_deliveries(key):
+                continue
             async with self._room_group_lock(key):
                 if self._room_deleted.get(key) or not await self.bot.store.has_pending_room_edit(*key):
+                    continue
+                if key in self._room_dispatch_jobs or await self.bot.store.has_room_deliveries(key):
                     continue
                 version = self._room_versions.get(key, 0) + 1
                 self._room_versions[key] = version

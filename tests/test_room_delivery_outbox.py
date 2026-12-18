@@ -158,3 +158,36 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501)
         self.store.set_translation_room_channel_language_sync(1, 20, "es")
         self.assertFalse(self.store.finish_mapped_room_delivery_sync(claim.key))
+
+    def test_operator_retry_only_unacknowledged_uncertain_current_scope(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
+        self.store.mark_room_delivery_uncertain_sync(claim.key)
+        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(2, 20, 100, "retry"))
+        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 30, 100, "retry"))
+        self.assertTrue(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
+        self.assertIsNotNone(self.store.claim_room_delivery_sync(1, 20, 0))
+
+    def test_operator_release_preserves_known_partial_ids(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        self.store.enqueue_room_deliveries_sync(1, 10, 101)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.prepare_room_delivery_parts_sync(claim.key, 2)
+        self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501)
+        self.store.mark_room_delivery_uncertain_sync(claim.key)
+        self.assertEqual([row.key for row in self.store.list_uncertain_room_deliveries_sync(1, 20)], [claim.key])
+        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
+        self.assertTrue(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "release"))
+        self.assertEqual(self.store.get_bridge_origin_for_translated_sync(1, 501).origin_message_id, 100)
+        self.assertEqual(self.store.claim_room_delivery_sync(1, 20, 0).origin_message_id, 101)
+
+    def test_operator_cannot_retry_deleted_or_reconfigured_original(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.mark_room_delivery_uncertain_sync(claim.key)
+        self.store.set_translation_room_channel_language_sync(1, 20, "es")
+        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
+        self.store.mark_pending_room_deletion_sync(1, 10, 100, False)
+        self.assertFalse(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "retry"))
+        self.assertTrue(self.store.resolve_uncertain_room_delivery_sync(1, 20, 100, "release"))
