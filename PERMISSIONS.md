@@ -46,3 +46,5 @@ If deletion fails because a permission is missing, restore the grant and restart
 | Manage Roles | Optional language-role assignment and channel permission overwrites |
 
 Existing-channel setup must continue to work without these grants. Explicitly preview and confirm any access changes; never require Administrator or modify unrelated roles. Check the role hierarchy and effective channel overrides. 
+
+Pending source edits also retry on a fresh or resumed Discord session. Recovery fetches the latest original using Read Message History and reuses the existing mapped messages. No new permissions are needed.

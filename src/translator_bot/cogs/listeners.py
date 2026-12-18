@@ -56,6 +56,7 @@ class ListenerCog(commands.Cog):
         self._room_deleted: TTLCache[tuple[int, int, int], bool] = TTLCache(50000, 3600)
         self._room_internal_deletes: TTLCache[tuple[int, int, int], bool] = TTLCache(50000, 600)
         self._room_locks: WeakValueDictionary[tuple[int, int, int], asyncio.Lock] = WeakValueDictionary()
+        self._room_recovery_lock = asyncio.Lock()
 
     def _room_group_lock(self, key: tuple[int, int, int]) -> asyncio.Lock:
         lock = self._room_locks.get(key)
@@ -749,7 +750,7 @@ class ListenerCog(commands.Cog):
                     message, destination_member.channel_id, existing_ids, reply_preview,
                     translated=translated, version=version,
                 )
-                return bool(existing_ids) and self._room_delivery_current(key, version)
+                return bool(existing_ids) and self.bot.guild_access_allowed(key[0]) and self._room_delivery_current(key, version)
 
         sent_ids: list[int] = []
         try:
@@ -820,7 +821,7 @@ class ListenerCog(commands.Cog):
             message, destination_member.channel_id, sent_ids, reply_preview,
             translated=translated, version=version,
         )
-        return bool(sent_ids) and self._room_delivery_current(key, version)
+        return len(sent_ids) == len(chunks) and self.bot.guild_access_allowed(key[0]) and self._room_delivery_current(key, version)
 
     async def _edit_existing_room_copy(
         self, key: tuple[int, int, int], destination_channel_id: int, webhook,
@@ -867,6 +868,8 @@ class ListenerCog(commands.Cog):
                     await self.bot.store.replace_bridge_message_links(
                         *key, destination_channel_id, updated_ids,
                     )
+            if not self.bot.guild_access_allowed(key[0]) or not self._room_delivery_current(key, version):
+                return []
             return updated_ids
 
     async def _after_room_copy_delivery(
@@ -1237,7 +1240,12 @@ class ListenerCog(commands.Cog):
         key = (guild_id, channel_id, message_id)
         try:
             room = await self.bot.store.get_translation_room_for_channel(guild_id, channel_id)
-            if room is None or not room.enabled or not self._room_delivery_current(key, version):
+            if not self._room_delivery_current(key, version):
+                return
+            if room is None:
+                await self._discard_room_edit(key, version)
+                return
+            if not room.enabled:
                 return
             if not (await self.bot.store.get_guild(guild_id)).enabled:
                 return
@@ -1248,22 +1256,29 @@ class ListenerCog(commands.Cog):
                 return
             message = await channel.fetch_message(message_id)
             if message.webhook_id is not None or message.author.bot:
+                await self._discard_room_edit(key, version)
                 return
             user_settings = await self.bot.store.get_user(message.author.id)
-            if user_settings.opt_out or not self._room_delivery_current(key, version):
+            if user_settings.opt_out:
+                await self._discard_room_edit(key, version)
+                return
+            if not self._room_delivery_current(key, version):
                 return
             members = await self.bot.store.list_translation_room_channels(room.room_id)
             delivered = await self._broadcast_room_message(
                 message, room, members, version=version, replace_existing=True,
             )
             if delivered:
-                async with self._room_group_lock(key):
-                    if self._room_delivery_current(key, version):
-                        await self.bot.store.finish_pending_room_edit(*key)
+                await self._discard_room_edit(key, version)
         except discord.NotFound:
             await self._handle_room_delete(*key)
         except Exception:
             log.exception("Failed to refresh translation-room edit for message %s", message_id)
+
+    async def _discard_room_edit(self, key: tuple[int, int, int], version: int) -> None:
+        async with self._room_group_lock(key):
+            if self._room_delivery_current(key, version):
+                await self.bot.store.finish_pending_room_edit(*key)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
@@ -1302,6 +1317,7 @@ class ListenerCog(commands.Cog):
         async with self._room_group_lock(key):
             links = await self.bot.store.get_bridge_message_links(*key)
             if not links and not delete_origin and not await self.bot.store.has_pending_room_deletion(*key):
+                await self.bot.store.finish_pending_room_edit(*key)
                 return
             # Persist the deletion intent before Discord requests. Keep mappings until
             # every member has been deleted or confirmed absent, even across restarts.
@@ -1326,8 +1342,16 @@ class ListenerCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        await self._retry_pending_room_deletions()
-        await self._retry_pending_room_edits()
+        await self._recover_room_lifecycle()
+
+    @commands.Cog.listener()
+    async def on_resumed(self) -> None:
+        await self._recover_room_lifecycle()
+
+    async def _recover_room_lifecycle(self) -> None:
+        async with self._room_recovery_lock:
+            await self._retry_pending_room_deletions()
+            await self._retry_pending_room_edits()
 
     async def _retry_pending_room_edits(self) -> None:
         for key in await self.bot.store.list_pending_room_edits():

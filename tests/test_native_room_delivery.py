@@ -52,6 +52,7 @@ def isolated_listener():
         "_delete_mapped_room_copies", "_retry_pending_room_deletions", "on_raw_message_edit",
         "_broadcast_room_message", "_consume_background_task", "_attachment_link_fallbacks",
         "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
+        "_discard_room_edit", "_recover_room_lifecycle", "on_resumed",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
@@ -124,6 +125,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_deleted = TTLCache(100, 3600)
         self.cog._room_internal_deletes = TTLCache(100, 600)
         self.cog._room_locks = WeakValueDictionary()
+        self.cog._room_recovery_lock = asyncio.Lock()
         # The reply refresh is exercised separately; don't leave a sleeping task here.
         self.cog._spawn = lambda coroutine: coroutine.close()
         self.message = SimpleNamespace(
@@ -652,3 +654,23 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             prepared_attachments=(), version=2, replace_existing=True,
         ))
         self.store.replace_bridge_message_links.assert_not_awaited()
+
+    async def test_missing_source_clears_pending_edit_without_creating_copy(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True))
+        self.destination.fetch_message = AsyncMock(side_effect=FileNotFoundError("deleted"))
+        await self.cog._refresh_room_message(*key, version=2)
+        self.store.finish_pending_room_edit.assert_awaited_once_with(*key)
+        self.webhook.send.assert_not_awaited()
+
+    async def test_resumed_session_recovers_deletes_before_edits(self):
+        steps = []
+        async def deletions():
+            steps.append("delete")
+        async def edits():
+            steps.append("edit")
+        self.cog._retry_pending_room_deletions = AsyncMock(side_effect=deletions)
+        self.cog._retry_pending_room_edits = AsyncMock(side_effect=edits)
+        await self.cog.on_resumed()
+        self.assertEqual(steps, ["delete", "edit"])
