@@ -48,3 +48,5 @@ If deletion fails because a permission is missing, restore the grant and restart
 Existing-channel setup must continue to work without these grants. Explicitly preview and confirm any access changes; never require Administrator or modify unrelated roles. Check the role hierarchy and effective channel overrides. 
 
 Pending source edits also retry on a fresh or resumed Discord session. Recovery fetches the latest original using Read Message History and reuses the existing mapped messages. No new permissions are needed.
+
+Room recovery checks current linked-channel membership and destination language; pending source edits with a changed room membership snapshot are not replayed. No additional permission is required.

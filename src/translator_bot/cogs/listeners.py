@@ -1334,6 +1334,11 @@ class ListenerCog(commands.Cog):
             if not self._room_delivery_current(key, version):
                 return
             members = await self.bot.store.list_translation_room_channels(room.room_id)
+            if not await self.bot.store.pending_room_edit_scope_matches(*key):
+                # A room was reconfigured since this edit was recorded. Do not
+                # replay historical text into newly linked or reassigned channels.
+                await self._discard_room_edit(key, version)
+                return
             delivered = await self._broadcast_room_message(
                 message, room, members, version=version, replace_existing=True,
             )

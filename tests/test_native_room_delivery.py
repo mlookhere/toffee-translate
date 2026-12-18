@@ -104,6 +104,7 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
             finish_pending_room_deletion=AsyncMock(),
             mark_pending_room_edit=AsyncMock(return_value=True),
             has_pending_room_edit=AsyncMock(return_value=True),
+            pending_room_edit_scope_matches=AsyncMock(return_value=True),
             list_pending_room_edits=AsyncMock(return_value=[]),
             finish_pending_room_edit=AsyncMock(),
             get_bridge_message_links_for_destination=AsyncMock(
@@ -770,3 +771,19 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 prepared_attachments=(attachment,),
             )
         self.webhook.send.assert_awaited_once()
+
+    async def test_recovery_does_not_broadcast_edit_after_room_scope_changes(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True, room_id=1))
+        self.message.webhook_id = None
+        self.message.author.bot = False
+        self.message.author.id = 123
+        self.destination.fetch_message = AsyncMock(return_value=self.message)
+        self.store.get_user = AsyncMock(return_value=SimpleNamespace(opt_out=False))
+        self.store.list_translation_room_channels = AsyncMock(return_value=[self.member])
+        self.store.pending_room_edit_scope_matches.return_value = False
+        self.cog._broadcast_room_message = AsyncMock()
+        await self.cog._refresh_room_message(*key, version=2)
+        self.cog._broadcast_room_message.assert_not_awaited()
+        self.store.finish_pending_room_edit.assert_awaited_once_with(*key)

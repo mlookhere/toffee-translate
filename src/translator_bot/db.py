@@ -212,6 +212,7 @@ class LocalStore:
                     guild_id INTEGER NOT NULL,
                     origin_channel_id INTEGER NOT NULL,
                     origin_message_id INTEGER NOT NULL,
+                    room_scope TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (guild_id, origin_channel_id, origin_message_id)
                 );
 
@@ -229,6 +230,9 @@ class LocalStore:
                     ON bridge_message_links(guild_id, translated_message_id);
                 """
             )
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(pending_room_edits)")}
+            if "room_scope" not in columns:
+                conn.execute("ALTER TABLE pending_room_edits ADD COLUMN room_scope TEXT NOT NULL DEFAULT ''")
             self._migrate_legacy_channel_mirrors(conn)
 
     def _migrate_legacy_channel_mirrors(self, conn: sqlite3.Connection) -> None:
@@ -754,23 +758,56 @@ class LocalStore:
                 (guild_id, origin_channel_id, origin_message_id),
             )
 
+    @staticmethod
+    def _room_edit_scope(conn: sqlite3.Connection, guild_id: int, origin_channel_id: int) -> str:
+        rows = conn.execute(
+            """
+            SELECT r.room_id, dst.channel_id, dst.language, dst.updated_at
+            FROM translation_rooms r
+            JOIN translation_room_channels src ON src.room_id=r.room_id
+            JOIN translation_room_channels dst ON dst.room_id=r.room_id
+            WHERE r.guild_id=? AND src.guild_id=r.guild_id AND src.channel_id=? AND src.enabled=1
+              AND dst.guild_id=r.guild_id AND dst.enabled=1
+            ORDER BY dst.channel_id
+            """,
+            (guild_id, origin_channel_id),
+        ).fetchall()
+        return json.dumps([tuple(row) for row in rows], separators=(",", ":")) if rows else ""
+
     def mark_pending_room_edit_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
         key = (guild_id, origin_channel_id, origin_message_id)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            scope = self._room_edit_scope(conn, guild_id, origin_channel_id)
+            if not scope:
+                return False
             conn.execute(
                 """
-                INSERT OR IGNORE INTO pending_room_edits
-                SELECT ?,?,? WHERE NOT EXISTS (
+                INSERT INTO pending_room_edits(guild_id, origin_channel_id, origin_message_id, room_scope)
+                SELECT ?,?,?,? WHERE NOT EXISTS (
                     SELECT 1 FROM pending_room_deletions
                     WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?
                 )
+                ON CONFLICT(guild_id, origin_channel_id, origin_message_id)
+                DO UPDATE SET room_scope=excluded.room_scope
                 """,
-                (*key, *key),
+                (*key, scope, *key),
             )
             return conn.execute(
                 "SELECT 1 FROM pending_room_edits WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
                 key,
             ).fetchone() is not None
+
+    def pending_room_edit_scope_matches_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT room_scope FROM pending_room_edits WHERE guild_id=? AND origin_channel_id=? AND origin_message_id=?",
+                (guild_id, origin_channel_id, origin_message_id),
+            ).fetchone()
+            return bool(row and row["room_scope"] and row["room_scope"] == self._room_edit_scope(
+                conn, guild_id, origin_channel_id,
+            ))
 
     def has_pending_room_edit_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
         with self._connect() as conn:
@@ -782,7 +819,7 @@ class LocalStore:
     def list_pending_room_edits_sync(self) -> list[tuple[int, int, int]]:
         with self._connect() as conn:
             return [tuple(row) for row in conn.execute(
-                "SELECT * FROM pending_room_edits ORDER BY origin_message_id"
+                "SELECT guild_id, origin_channel_id, origin_message_id FROM pending_room_edits ORDER BY origin_message_id"
             ).fetchall()]
 
     def finish_pending_room_edit_sync(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> None:
@@ -1131,6 +1168,11 @@ class StateStore:
 
     async def mark_pending_room_edit(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
         return await asyncio.to_thread(self.local.mark_pending_room_edit_sync, guild_id, origin_channel_id, origin_message_id)
+
+    async def pending_room_edit_scope_matches(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
+        return await asyncio.to_thread(
+            self.local.pending_room_edit_scope_matches_sync, guild_id, origin_channel_id, origin_message_id,
+        )
 
     async def has_pending_room_edit(self, guild_id: int, origin_channel_id: int, origin_message_id: int) -> bool:
         return await asyncio.to_thread(self.local.has_pending_room_edit_sync, guild_id, origin_channel_id, origin_message_id)
