@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from translator_bot.cache import TTLCache
+from translator_bot.text_utils import is_translatable_message
 from translator_bot.room_presentation import (
     ReplyPreview, attachment_fallback, room_author_name, room_body, room_chunks,
     room_description, room_message_text,
@@ -49,6 +50,7 @@ def isolated_listener():
         "_delete_all_room_copies", "_delete_bulk_room_copies",
         "_edit_existing_room_copy", "_after_room_copy_delivery", "_refresh_room_message",
         "_delete_mapped_room_copies", "_retry_pending_room_deletions", "on_raw_message_edit",
+        "_broadcast_room_message", "_consume_background_task", "_attachment_link_fallbacks",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
@@ -69,6 +71,7 @@ def isolated_listener():
         "room_chunks": room_chunks, "room_body": room_body, "room_description": room_description,
         "attachment_fallback": attachment_fallback, "PreparedAttachment": PreparedAttachment,
         "asyncio": asyncio, "defaultdict": defaultdict, "BRIDGE_CONTENT_LIMIT": 1950,
+        "is_translatable_message": is_translatable_message,
     }
     exec(compile("from __future__ import annotations\n" + ast.unparse(module), "listeners_delivery_subset.py", "exec"), scope)
     return scope["IsolatedListener"]()
@@ -501,3 +504,89 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._refresh_room_message = AsyncMock()
         await self.cog.on_raw_message_edit(payload)
         self.cog._refresh_room_message.assert_not_awaited()
+
+
+    async def test_unified_room_routes_from_every_language_view(self):
+        from unittest.mock import Mock
+
+        members = [
+            SimpleNamespace(channel_id=10, language="en", enabled=True),
+            SimpleNamespace(channel_id=20, language="ko", enabled=True),
+            SimpleNamespace(channel_id=30, language="zh", enabled=True),
+            SimpleNamespace(channel_id=40, language="es", enabled=True),
+            SimpleNamespace(channel_id=50, language="en", enabled=True),
+            SimpleNamespace(channel_id=60, language="fr", enabled=False),
+        ]
+        room = SimpleNamespace(room_id=1, enabled=True, primary_channel_id=10, primary_language="en")
+        self.bot.settings.passive_min_chars = 2
+        self.bot.settings.first_visible_soft_deadline_seconds = 0.75
+        self.bot.app_emojis.prewarm = AsyncMock()
+        self.cog._prepare_room_attachments = AsyncMock(return_value=())
+        self.cog._safe_send_pretranslated_room_copy = AsyncMock()
+        self.cog._finish_room_message = AsyncMock()
+        self.bot.engine.should_refine_room_message = Mock(return_value=False)
+
+        def start_fast(content, targets, source):
+            results = {target: SimpleNamespace(
+                translated=f"{source} to {target}", source=source, target=target, engine="google nmt",
+            ) for target in targets}
+            return SimpleNamespace(final_task=asyncio.create_task(asyncio.sleep(0)), snapshot=lambda: results)
+
+        self.bot.engine.start_translate_many_fast = Mock(side_effect=start_fast)
+        for index, origin in enumerate(members[:5]):
+            with self.subTest(origin=origin.channel_id):
+                self.message.id = 100 + index
+                self.message.channel.id = origin.channel_id
+                self.cog._resolve_room_source_language = AsyncMock(return_value=SimpleNamespace(
+                    language=origin.language, method="test", confidence=None, margin=None,
+                ))
+                self.cog._safe_send_pretranslated_room_copy.reset_mock()
+                self.bot.engine.start_translate_many_fast.reset_mock()
+                await self.cog._broadcast_room_message(self.message, room, members)
+                expected = {member.channel_id for member in members if member.enabled and member.channel_id != origin.channel_id}
+                deliveries = {call.args[2].channel_id: call.kwargs for call in self.cog._safe_send_pretranslated_room_copy.await_args_list}
+                self.assertEqual(set(deliveries), expected)
+                self.assertEqual(self.cog._safe_send_pretranslated_room_copy.await_count, len(expected))
+                expected_targets = list(dict.fromkeys(member.language for member in members
+                    if member.channel_id in expected and member.language != origin.language))
+                self.bot.engine.start_translate_many_fast.assert_called_once_with(
+                    self.message.content, expected_targets, origin.language,
+                )
+                for member in members:
+                    if member.channel_id not in expected:
+                        continue
+                    delivery = deliveries[member.channel_id]
+                    if member.language == origin.language:
+                        self.assertEqual(delivery["rendered"], self.message.content)
+                        self.assertFalse(delivery["translated"])
+                    else:
+                        self.assertEqual(delivery["rendered"], f"{origin.language} to {member.language}")
+
+    async def test_same_language_only_room_never_starts_translation_engine(self):
+        from unittest.mock import Mock
+
+        room = SimpleNamespace(enabled=True, primary_channel_id=10, primary_language="en")
+        members = [SimpleNamespace(channel_id=channel_id, language="en", enabled=True) for channel_id in (10, 20, 30)]
+        self.bot.settings.passive_min_chars = 2
+        self.bot.app_emojis.prewarm = AsyncMock()
+        self.cog._prepare_room_attachments = AsyncMock(return_value=())
+        self.cog._safe_send_pretranslated_room_copy = AsyncMock()
+        self.cog._resolve_room_source_language = AsyncMock(return_value=SimpleNamespace(
+            language="en", method="test", confidence=None, margin=None,
+        ))
+        self.bot.engine.start_translate_many_fast = Mock()
+        self.bot.engine.should_refine_room_message = Mock()
+        await self.cog._broadcast_room_message(self.message, room, members)
+        self.bot.engine.start_translate_many_fast.assert_not_called()
+        self.bot.engine.should_refine_room_message.assert_not_called()
+        self.assertEqual(self.cog._safe_send_pretranslated_room_copy.await_count, 2)
+        for call in self.cog._safe_send_pretranslated_room_copy.await_args_list:
+            self.assertEqual(call.kwargs["rendered"], self.message.content)
+            self.assertFalse(call.kwargs["translated"])
+
+    async def test_removed_origin_cannot_fan_out_to_room(self):
+        room = SimpleNamespace(enabled=True, primary_channel_id=10, primary_language="en")
+        members = [SimpleNamespace(channel_id=20, language="ko", enabled=True)]
+        self.cog._resolve_room_source_language = AsyncMock()
+        await self.cog._broadcast_room_message(self.message, room, members)
+        self.cog._resolve_room_source_language.assert_not_awaited()

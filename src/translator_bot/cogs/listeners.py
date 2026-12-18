@@ -197,11 +197,10 @@ class ListenerCog(commands.Cog):
             (member for member in members if member.enabled and member.channel_id == message.channel.id),
             None,
         )
-        fallback_language = (
-            source_member.language
-            if source_member is not None
-            else room.primary_language if message.channel.id == room.primary_channel_id else "en"
-        )
+        # Only a currently enabled member can originate conversation traffic.
+        if source_member is None:
+            return
+        fallback_language = source_member.language
         destinations = [
             member for member in members
             if member.enabled and member.channel_id != message.channel.id
@@ -224,12 +223,15 @@ class ListenerCog(commands.Cog):
 
         content = message.content or ""
         translatable = bool(content and is_translatable_message(content, self.bot.settings.passive_min_chars))
-        unique_targets = list(dict.fromkeys(member.language for member in destinations))
+        # Same-language views do not need a provider call or a pending translation.
+        unique_targets = list(dict.fromkeys(
+            member.language for member in destinations if member.language != resolution.language
+        ))
         fast_job = None
         quality_task: asyncio.Task | None = None
         translations: dict = {}
 
-        if translatable:
+        if translatable and unique_targets:
             if self.bot.engine.should_refine_room_message(
                 content, resolution_method=resolution.method, context=context
             ):
@@ -310,7 +312,7 @@ class ListenerCog(commands.Cog):
         for destination_member in destinations:
             if destination_member.channel_id == message.channel.id:
                 continue
-            if translatable:
+            if translatable and destination_member.language != resolution.language:
                 result = translations.get(destination_member.language)
                 if result is None or self._translation_tier(result) <= 0:
                     rendered = f"🌐 *Translating…*\n{content}"
