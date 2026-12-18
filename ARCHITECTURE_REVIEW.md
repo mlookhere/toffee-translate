@@ -19,7 +19,7 @@ Approved product contract: one conversation; every linked text channel is an equ
 | Identity | Human display name/avatar copied, profile belongs to webhook | #4: private original-profile action, avoid source-channel disclosure |
 | Replies | Inline preview and mapped jump link; limited delayed refresh | #4: localized safe preview, eventual mapping reconciliation and stable reply IDs |
 | Media | Prefetch falls back to CDN link, late bytes not promoted | #4: preserve real attachments/ spoilers and upgrade fallback media without overwriting newer content |
-| Lifecycle | Draft #11 adds reverse deletion, pending-delete persistence, in-place edits, generation guards and multipart updates | #3: remaining edit failure recovery, race review and permissions behavior |
+| Lifecycle | Draft #11 adds reverse deletion, pending-delete persistence, in-place edits, generation guards and multipart updates | #3: durable source-edit recovery and first-send/edit serialization added; review remaining failure cases and permissions behavior |
 | Reactions | Bot mirrors reaction presence, not remote individuals/counts | #3/#4: recheck mappings under lock; test add/remove, multipart and deletion |
 | Privacy | Linked channels deliberately share conversation content | #12/#13: only bridge explicitly approved channels, never silently cross access boundaries; explain shared visibility before setup |
 | Setup | Existing channel picker and /mirror commands | #13: guided /setup, optional channel creation and language roles; preserve existing setup |

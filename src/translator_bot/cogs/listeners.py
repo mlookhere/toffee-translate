@@ -878,7 +878,7 @@ class ListenerCog(commands.Cog):
                         )
                         updated_ids = ids[:len(chunks)] + failed
                         if failed:
-                            raise RuntimeError("Could not remove surplus translation parts")
+                            return []  # Incomplete edit; keep mappings and let recovery retry.
             finally:
                 # Keep newly created parts discoverable even if an edit/delete arrives mid-request.
                 if updated_ids != ids:

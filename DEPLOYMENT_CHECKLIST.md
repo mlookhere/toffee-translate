@@ -14,6 +14,7 @@
 - [ ] Review [PERMISSIONS.md](PERMISSIONS.md) and verify effective channel/category overrides in every linked room.
 - [ ] Test deletion from a translated copy with Manage Messages granted.
 - [ ] In an isolated test room, remove Manage Messages, trigger reverse deletion, restore the grant and restart; confirm pending deletion recovery.
+- [ ] Trigger a failed mirrored source edit, restore permissions/connectivity, resume/restart; confirm latest source text updates the same mapped message IDs, not duplicate posts.
 
 ## Google Cloud Translation (recommended)
 
