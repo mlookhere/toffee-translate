@@ -1,0 +1,83 @@
+# Deployment checklist — ToffeeTranslate v1.7.0
+
+## Backups
+
+- [ ] Back up `.env`.
+- [ ] Back up `data\translator_bot.sqlite3`.
+- [ ] Preserve `data\qwen`, `data\fastmt`, `data\m2m100`, and `data\argos-packages` during upgrades.
+
+## Discord
+
+- [ ] Message Content Intent enabled.
+- [ ] Bot invited with `bot` + `applications.commands` scopes.
+- [ ] Every room channel grants View Channel, Send Messages, Read Message History, Add Reactions, Embed Links, Attach Files, Manage Webhooks.
+
+## Google Cloud Translation (recommended)
+
+- [ ] Dedicated/known Google Cloud project selected.
+- [ ] Cloud Translation API enabled.
+- [ ] API key created and restricted to Cloud Translation API.
+- [ ] Server/VPS IP application restriction added where practical.
+- [ ] `GOOGLE_TRANSLATE_API_KEY` configured.
+- [ ] `GOOGLE_CLOUD_PROJECT_ID` configured if Translation LLM quality is desired.
+- [ ] Quotas/budget alerts reviewed.
+
+## Gemini (optional)
+
+- [ ] Deployment is eligible under current Gemini Developer API age/use terms before enabling it.
+- [ ] Current Gemini auth key created/restricted.
+- [ ] Paid/unpaid data-use terms reviewed for the deployment.
+- [ ] `GEMINI_API_KEY` left blank when Gemini is not appropriate.
+
+## Local safety stack
+
+- [ ] `scripts\install.ps1` succeeds.
+- [ ] `scripts\models.ps1 fastmt` succeeds.
+- [ ] `scripts\models.ps1 fastmt-test` succeeds.
+- [ ] Qwen Q4_K_M prepared with `scripts\models.ps1 qwen`.
+- [ ] `scripts\models.ps1 qwen-test` succeeds or Qwen is intentionally disabled.
+- [ ] Optional M2M100/Argos deep fallbacks prepared if desired.
+
+## Adaptive pipeline
+
+- [ ] `scripts\models.ps1 cloud-test` reports expected providers.
+- [ ] `scripts\models.ps1 realtime-test` completes without missing targets.
+- [ ] `FIRST_VISIBLE_SOFT_DEADLINE_SECONDS` is bounded (default 0.75).
+- [ ] `FIRST_VISIBLE_HARD_DEADLINE_SECONDS` is bounded (default 4.0).
+- [ ] Fast local hedge is warm at startup.
+- [ ] Qwen uses 2 threads / below-normal priority on the 4-vCPU profile.
+
+## Regression
+
+- [ ] `scripts\self-check.ps1` passes all tests.
+- [ ] `python -m compileall`/self-check reports no syntax errors.
+
+## Live Discord acceptance
+
+- [ ] Normal message appears in all linked rooms quickly.
+- [ ] Slang/context message appears quickly and can improve in place.
+- [ ] Arbitrary-language input works in every channel.
+- [ ] Pending `Translating…` copy is edited rather than duplicated.
+- [ ] No late FastMT result downgrades a quality result.
+- [ ] URLs/mentions/code/custom emoji survive translation.
+- [ ] External static and animated Nitro emoji render.
+- [ ] Unicode/custom reaction add/remove syncs both directions.
+- [ ] Image/GIF/file/URL/sticker bridging works.
+- [ ] Edits/deletes/reply links work.
+- [ ] `/health` shows expected provider/local state.
+- [ ] `/performance` shows first-visible p50/p95 after 20–50 messages.
+
+## Cold-start acceptance
+
+- [ ] Restart the server/bot from cold.
+- [ ] Send a message while local FastMT/Qwen are warming.
+- [ ] With cloud configured, cloud first-pass keeps the room responsive.
+- [ ] With cloud disabled/unavailable, the linked original/pending copy appears instead of a long blank wait.
+- [ ] Later messages automatically use recovered/warmed engines.
+
+## Service
+
+- [ ] Manual run validated before registering startup.
+- [ ] `scripts\register-startup-task.ps1` run as Administrator if desired.
+- [ ] Scheduled task runs under Network Service and logs are writable.
+- [ ] Restart behavior tested.

@@ -1,0 +1,729 @@
+from __future__ import annotations
+
+import logging
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from ..db import ChannelRule, GuildSettings
+from ..discord_utils import language_autocomplete, parse_targets, source_language_autocomplete
+from ..languages import (
+    LANGUAGES,
+    MIRROR_COMMON_LANGUAGE_CODES,
+    language_name,
+    mirror_language_pages,
+    normalize_language,
+    supported_language,
+)
+from ..translator import TranslationError
+
+log = logging.getLogger(__name__)
+
+
+def _member_can_manage_guild(interaction: discord.Interaction) -> bool:
+    member = interaction.user
+    return bool(
+        interaction.guild is not None
+        and isinstance(member, discord.Member)
+        and (member.guild_permissions.manage_guild or member.guild_permissions.administrator)
+    )
+
+
+def _resolve_guild_channel(guild: discord.Guild, channel_id: int):
+    getter = getattr(guild, "get_channel_or_thread", None)
+    if getter:
+        channel = getter(channel_id)
+        if channel is not None:
+            return channel
+    return guild.get_channel(channel_id)
+
+
+def _room_channel_permission_error(bot, guild: discord.Guild, channel) -> str | None:
+    member = guild.me or (guild.get_member(bot.user.id) if bot.user else None)
+    if member is None:
+        return "I could not resolve my server member permissions."
+    if not hasattr(channel, "permissions_for"):
+        return "That selection is not a supported server text channel."
+
+    perms = channel.permissions_for(member)
+    mention = getattr(channel, "mention", "that channel")
+    checks = [
+        (perms.view_channel, "View Channel"),
+        (perms.send_messages, "Send Messages"),
+        (perms.read_message_history, "Read Message History"),
+        (perms.add_reactions, "Add Reactions"),
+        (perms.embed_links, "Embed Links"),
+        (perms.attach_files, "Attach Files"),
+        (perms.manage_webhooks, "Manage Webhooks"),
+    ]
+    missing = [name for allowed, name in checks if not allowed]
+    if missing:
+        return f"I need **{', '.join(missing)}** in {mention} for full two-way room mirroring."
+    return None
+
+
+async def _configure_room_link(
+    bot,
+    interaction: discord.Interaction,
+    *,
+    source_channel_id: int,
+    destination_channel_id: int,
+    target_language: str,
+    requester_id: int,
+) -> str:
+    guild = interaction.guild
+    if guild is None:
+        raise ValueError("This can only be configured inside a server.")
+    if source_channel_id == destination_channel_id:
+        raise ValueError("The source and destination channels must be different.")
+
+    source = _resolve_guild_channel(guild, source_channel_id)
+    destination = _resolve_guild_channel(guild, destination_channel_id)
+    if source is None:
+        raise ValueError("The source channel no longer exists or is unavailable.")
+    if destination is None:
+        raise ValueError("The destination channel could not be resolved.")
+
+    source_room = await bot.store.get_translation_room_for_channel(guild.id, source_channel_id)
+    destination_room = await bot.store.get_translation_room_for_channel(guild.id, destination_channel_id)
+    if destination_room is not None and (source_room is None or destination_room.room_id != source_room.room_id):
+        raise ValueError("The destination channel already belongs to another translation room.")
+    if source_room is not None and destination_channel_id == source_room.primary_channel_id:
+        raise ValueError("The General/English primary channel cannot be selected as a translated destination.")
+
+    for channel in (source, destination):
+        permission_error = _room_channel_permission_error(bot, guild, channel)
+        if permission_error:
+            raise ValueError(permission_error)
+
+    # Create/adopt webhooks before committing the room link. This surfaces webhook
+    # limits or permission problems during setup instead of on a user's first post.
+    try:
+        await bot.bridge_webhooks.ensure_with_retry(source)
+        await bot.bridge_webhooks.ensure_with_retry(destination)
+    except (discord.Forbidden, discord.HTTPException, RuntimeError) as exc:
+        raise ValueError(f"I could not prepare the translation webhooks: {exc}") from exc
+
+    room = await bot.store.link_translation_channel(
+        guild.id,
+        source_channel_id,
+        destination_channel_id,
+        target_language,
+        requester_id,
+    )
+    members = await bot.store.list_translation_room_channels(room.room_id)
+    destination_member = next((member for member in members if member.channel_id == destination_channel_id), None)
+    target = destination_member.language if destination_member else target_language
+    return (
+        f"✅ Translation room updated. General/primary: <#{room.primary_channel_id}> (**English display + fallback**).\n"
+        f"Linked: <#{destination_channel_id}> (**{language_name(target)} display**).\n"
+        "Messages, replies, images, GIF links, stickers, and attachments now flow in both directions. "
+        "Each message is detected independently; the channel language is only a display target and ambiguity fallback."
+    )
+
+
+class MirrorDestinationSelect(discord.ui.ChannelSelect):
+    def __init__(self, parent: "MirrorDestinationView"):
+        super().__init__(
+            placeholder="Choose the linked language channel…",
+            min_values=1,
+            max_values=1,
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+        )
+        self.parent_view = parent
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not self.values:
+            await interaction.response.send_message("Choose a destination channel.", ephemeral=True)
+            return
+        await self.parent_view.choose_destination(interaction, int(self.values[0].id))
+
+
+class MirrorDestinationView(discord.ui.View):
+    def __init__(
+        self,
+        bot,
+        *,
+        requester_id: int,
+        guild_id: int,
+        source_channel_id: int,
+        target_language: str,
+    ):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.requester_id = requester_id
+        self.guild_id = guild_id
+        self.source_channel_id = source_channel_id
+        self.target_language = target_language
+        self.add_item(MirrorDestinationSelect(self))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.requester_id:
+            await interaction.response.send_message("Only the admin who opened this setup can use it.", ephemeral=True)
+            return False
+        if not _member_can_manage_guild(interaction):
+            await interaction.response.send_message("You need **Manage Server** to configure translation rooms.", ephemeral=True)
+            return False
+        return True
+
+    async def choose_destination(self, interaction: discord.Interaction, destination_channel_id: int) -> None:
+        if interaction.guild is None or interaction.guild.id != self.guild_id:
+            await interaction.response.send_message("This setup is no longer attached to the original server.", ephemeral=True)
+            return
+        try:
+            result = await _configure_room_link(
+                self.bot,
+                interaction,
+                source_channel_id=self.source_channel_id,
+                destination_channel_id=destination_channel_id,
+                target_language=self.target_language,
+                requester_id=self.requester_id,
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        await interaction.response.edit_message(content=result, view=None)
+        self.stop()
+
+
+class _MirrorPickerBaseView(discord.ui.View):
+    def __init__(self, bot, *, requester_id: int, guild_id: int, source_channel_id: int):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.requester_id = requester_id
+        self.guild_id = guild_id
+        self.source_channel_id = source_channel_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.requester_id:
+            await interaction.response.send_message("Only the admin who opened this setup can use it.", ephemeral=True)
+            return False
+        if not _member_can_manage_guild(interaction):
+            await interaction.response.send_message("You need **Manage Server** to configure translation rooms.", ephemeral=True)
+            return False
+        if interaction.guild is None or interaction.guild.id != self.guild_id:
+            await interaction.response.send_message("This setup is no longer attached to the original server.", ephemeral=True)
+            return False
+        return True
+
+    async def show_destination(self, interaction: discord.Interaction, target_language: str) -> None:
+        view = MirrorDestinationView(
+            self.bot,
+            requester_id=self.requester_id,
+            guild_id=self.guild_id,
+            source_channel_id=self.source_channel_id,
+            target_language=target_language,
+        )
+        await interaction.response.edit_message(
+            content=(
+                f"Current channel: <#{self.source_channel_id}>\n"
+                f"Linked channel language: **{language_name(target_language)}** (`{target_language}`)\n\n"
+                "Choose the channel that should join this translation room. If the current channel is not already "
+                "in a room, it becomes the **General/English primary channel**. Users may still type any language there."
+            ),
+            view=view,
+        )
+        self.stop()
+
+
+class MirrorTargetSelect(discord.ui.Select):
+    def __init__(self, parent: "MirrorLanguagePickerView"):
+        by_code = {lang.code: lang for lang in LANGUAGES}
+        options = [
+            discord.SelectOption(label=by_code[code].name, value=code, description=f"Channel language: {by_code[code].name}")
+            for code in MIRROR_COMMON_LANGUAGE_CODES
+        ]
+        options.append(
+            discord.SelectOption(
+                label="More languages…",
+                value="__more__",
+                description="Browse every other supported language",
+            )
+        )
+        super().__init__(placeholder="Choose the linked channel language…", min_values=1, max_values=1, options=options)
+        self.parent_view = parent
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        value = self.values[0]
+        if value == "__more__":
+            view = MirrorLanguageRangeView(
+                self.parent_view.bot,
+                requester_id=self.parent_view.requester_id,
+                guild_id=self.parent_view.guild_id,
+                source_channel_id=self.parent_view.source_channel_id,
+            )
+            await interaction.response.edit_message(
+                content=f"Current channel: <#{self.parent_view.source_channel_id}>\n\nChoose a language range:",
+                view=view,
+            )
+            self.parent_view.stop()
+            return
+        await self.parent_view.show_destination(interaction, value)
+
+
+class MirrorLanguagePickerView(_MirrorPickerBaseView):
+    def __init__(self, bot, *, requester_id: int, guild_id: int, source_channel_id: int):
+        super().__init__(bot, requester_id=requester_id, guild_id=guild_id, source_channel_id=source_channel_id)
+        self.add_item(MirrorTargetSelect(self))
+
+
+class MirrorLanguageRangeSelect(discord.ui.Select):
+    def __init__(self, parent: "MirrorLanguageRangeView"):
+        self.pages = mirror_language_pages()
+        options = []
+        for index, page in enumerate(self.pages):
+            first, last = page[0], page[-1]
+            options.append(
+                discord.SelectOption(
+                    label=f"{first.name} – {last.name}",
+                    value=str(index),
+                    description=f"{len(page)} supported language{'s' if len(page) != 1 else ''}",
+                )
+            )
+        super().__init__(placeholder="Choose a language range…", min_values=1, max_values=1, options=options)
+        self.parent_view = parent
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        page = self.pages[int(self.values[0])]
+        view = MirrorLanguagePageView(
+            self.parent_view.bot,
+            requester_id=self.parent_view.requester_id,
+            guild_id=self.parent_view.guild_id,
+            source_channel_id=self.parent_view.source_channel_id,
+            languages=page,
+        )
+        await interaction.response.edit_message(
+            content=(
+                f"Current channel: <#{self.parent_view.source_channel_id}>\n\n"
+                f"Choose the linked channel language (**{page[0].name} – {page[-1].name}**):"
+            ),
+            view=view,
+        )
+        self.parent_view.stop()
+
+
+class MirrorLanguageRangeView(_MirrorPickerBaseView):
+    def __init__(self, bot, *, requester_id: int, guild_id: int, source_channel_id: int):
+        super().__init__(bot, requester_id=requester_id, guild_id=guild_id, source_channel_id=source_channel_id)
+        self.add_item(MirrorLanguageRangeSelect(self))
+
+
+class MirrorLanguagePageSelect(discord.ui.Select):
+    def __init__(self, parent: "MirrorLanguagePageView", languages):
+        super().__init__(
+            placeholder="Choose the linked channel language…",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label=lang.name, value=lang.code, description=f"Language code: {lang.code}")
+                for lang in languages
+            ],
+        )
+        self.parent_view = parent
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.parent_view.show_destination(interaction, self.values[0])
+
+
+class MirrorLanguagePageView(_MirrorPickerBaseView):
+    def __init__(self, bot, *, requester_id: int, guild_id: int, source_channel_id: int, languages):
+        super().__init__(bot, requester_id=requester_id, guild_id=guild_id, source_channel_id=source_channel_id)
+        self.add_item(MirrorLanguagePageSelect(self, languages))
+
+
+class AdminCog(commands.Cog):
+    autotranslate = app_commands.Group(name="autotranslate", description="Configure legacy same-channel passive translation")
+    mirror = app_commands.Group(name="mirror", description="Configure bidirectional multilingual translation rooms")
+    guildconfig = app_commands.Group(name="guildconfig", description="Configure this server's translation bot")
+    models = app_commands.Group(name="models", description="Inspect or install local translation models")
+
+    def __init__(self, bot):
+        self.bot = bot
+
+        async def mirror_context_callback(interaction: discord.Interaction, message: discord.Message) -> None:
+            await self.mirror_channel_context(interaction, message)
+
+        mirror_context_callback = app_commands.guild_only()(mirror_context_callback)
+        mirror_context_callback = app_commands.default_permissions(manage_guild=True)(mirror_context_callback)
+        self.mirror_context = app_commands.ContextMenu(name="Auto-Translate Channel", callback=mirror_context_callback)
+
+    async def cog_load(self) -> None:
+        self.bot.tree.add_command(self.mirror_context)
+
+    async def cog_unload(self) -> None:
+        self.bot.tree.remove_command(self.mirror_context.name, type=self.mirror_context.type)
+
+    async def _require_manage_guild(self, interaction: discord.Interaction) -> bool:
+        if not _member_can_manage_guild(interaction):
+            if interaction.response.is_done():
+                await interaction.followup.send("You need **Manage Server** to use this command.", ephemeral=True)
+            else:
+                await interaction.response.send_message("You need **Manage Server** to use this command.", ephemeral=True)
+            return False
+        return True
+
+    async def _require_owner(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id in self.bot.settings.owner_ids or await self.bot.is_owner(interaction.user):
+            return True
+        await interaction.response.send_message("Only the bot owner can install server-wide translation models.", ephemeral=True)
+        return False
+
+    async def mirror_channel_context(self, interaction: discord.Interaction, message: discord.Message) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        if interaction.guild is None or message.guild is None or interaction.guild.id != message.guild.id:
+            await interaction.response.send_message("This can only be configured inside a server.", ephemeral=True)
+            return
+
+        current_room = await self.bot.store.get_translation_room_for_channel(interaction.guild.id, message.channel.id)
+        if current_room:
+            intro = (
+                f"{message.channel.mention} is already in translation room **#{current_room.room_id}**, whose primary "
+                f"channel is <#{current_room.primary_channel_id}> (**General / English display**).\n\n"
+                "Choose the language of the **new channel** you want to add:"
+            )
+        else:
+            intro = (
+                f"Create a translation room from {message.channel.mention}. This channel becomes **General / English display**. "
+                "People can still type any language in it; English is the display target and ambiguity fallback.\n\n"
+                "Choose the language for the channel you want to link:"
+            )
+        view = MirrorLanguagePickerView(
+            self.bot,
+            requester_id=interaction.user.id,
+            guild_id=interaction.guild.id,
+            source_channel_id=message.channel.id,
+        )
+        await interaction.response.send_message(intro, view=view, ephemeral=True)
+
+    @mirror.command(name="add", description="Link a channel into a bidirectional translated room")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(
+        source="General/English primary or any channel already in the room",
+        destination="Channel to add to the room",
+        target="Language users should read in the destination channel",
+    )
+    @app_commands.autocomplete(target=language_autocomplete)
+    async def mirror_add(
+        self,
+        interaction: discord.Interaction,
+        source: discord.TextChannel,
+        destination: discord.TextChannel,
+        target: str,
+    ) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        target_code = supported_language(target)
+        if not target_code:
+            await interaction.response.send_message("Choose a valid target language.", ephemeral=True)
+            return
+        try:
+            result = await _configure_room_link(
+                self.bot,
+                interaction,
+                source_channel_id=source.id,
+                destination_channel_id=destination.id,
+                target_language=target_code,
+                requester_id=interaction.user.id,
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        await interaction.response.send_message(result, ephemeral=True)
+
+    @mirror.command(name="remove", description="Remove one non-primary channel from its translation room")
+    @app_commands.default_permissions(manage_guild=True)
+    async def mirror_remove(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        result = await self.bot.store.remove_translation_room_channel(interaction.guild_id, channel.id)
+        if result == "primary":
+            await interaction.response.send_message(
+                "That is the General/English primary channel. Use `/mirror delete-room` if you want to remove the whole room.",
+                ephemeral=True,
+            )
+        elif result == "missing":
+            await interaction.response.send_message("That channel is not part of a translation room.", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"Removed {channel.mention} from its translation room.", ephemeral=True)
+
+    @mirror.command(name="delete-room", description="Delete the translation room containing this channel")
+    @app_commands.default_permissions(manage_guild=True)
+    async def mirror_delete_room(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        deleted = await self.bot.store.delete_translation_room_for_channel(interaction.guild_id, channel.id)
+        await interaction.response.send_message(
+            "Translation room deleted." if deleted else "That channel is not part of a translation room.",
+            ephemeral=True,
+        )
+
+    @mirror.command(name="language", description="Change the language of a linked non-primary channel")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.autocomplete(target=language_autocomplete)
+    async def mirror_language(self, interaction: discord.Interaction, channel: discord.TextChannel, target: str) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        room = await self.bot.store.get_translation_room_for_channel(interaction.guild_id, channel.id)
+        if room is None:
+            await interaction.response.send_message("That channel is not part of a translation room.", ephemeral=True)
+            return
+        if room.primary_channel_id == channel.id:
+            await interaction.response.send_message(
+                "The primary room is intentionally **English display/fallback**, but users may type any language there.",
+                ephemeral=True,
+            )
+            return
+        target_code = supported_language(target)
+        if not target_code:
+            await interaction.response.send_message("Choose a valid target language.", ephemeral=True)
+            return
+        await self.bot.store.set_translation_room_channel_language(interaction.guild_id, channel.id, target_code)
+        await interaction.response.send_message(
+            f"{channel.mention} now receives room messages in **{language_name(target_code)}**.", ephemeral=True
+        )
+
+    @mirror.command(name="list", description="List bidirectional translation rooms")
+    @app_commands.default_permissions(manage_guild=True)
+    async def mirror_list(self, interaction: discord.Interaction) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        rooms = await self.bot.store.list_translation_rooms(interaction.guild_id)
+        if not rooms:
+            await interaction.response.send_message("No translation rooms are configured.", ephemeral=True)
+            return
+        blocks = []
+        for room, members in rooms[:20]:
+            parts = []
+            for member in members:
+                primary = " (primary)" if member.is_primary else ""
+                parts.append(f"<#{member.channel_id}> — **{language_name(member.language)}**{primary}")
+            blocks.append(f"**Room #{room.room_id}**\n" + "\n".join(parts))
+        await interaction.response.send_message("\n\n".join(blocks)[:3900], ephemeral=True)
+
+    @autotranslate.command(name="add", description="Enable legacy passive translation in a text channel")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(
+        channel="Channel to watch",
+        targets="Comma-separated target languages, e.g. es,fr,de",
+        source="Source language or auto",
+        reply_mode="Reply to each source message, or post normally in the channel",
+        translate_bots="Also translate messages sent by other bots",
+    )
+    @app_commands.autocomplete(source=source_language_autocomplete)
+    @app_commands.choices(
+        reply_mode=[
+            app_commands.Choice(name="Reply to source message", value="reply"),
+            app_commands.Choice(name="Post in channel", value="channel"),
+        ]
+    )
+    async def autotranslate_add(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        targets: str,
+        source: str = "auto",
+        reply_mode: str = "reply",
+        translate_bots: bool = False,
+    ) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        try:
+            parsed_targets = parse_targets(targets)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        source_code = normalize_language(source)
+        if not source_code:
+            await interaction.response.send_message("Invalid source language.", ephemeral=True)
+            return
+        rule = ChannelRule(
+            guild_id=interaction.guild_id,
+            channel_id=channel.id,
+            enabled=True,
+            target_languages=parsed_targets,
+            source_language=None if source_code == "auto" else source_code,
+            translate_bots=translate_bots,
+            reply_mode=reply_mode,
+        )
+        await self.bot.store.save_channel_rule(rule)
+        names = ", ".join(f"{language_name(code)} (`{code}`)" for code in parsed_targets)
+        await interaction.response.send_message(
+            f"Auto-translation enabled in {channel.mention} → {names}. Source: **{language_name(rule.source_language) if rule.source_language else 'automatic'}**.",
+            ephemeral=True,
+        )
+
+    @autotranslate.command(name="remove", description="Disable passive translation in a text channel")
+    @app_commands.default_permissions(manage_guild=True)
+    async def autotranslate_remove(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        await self.bot.store.delete_channel_rule(interaction.guild_id, channel.id)
+        await interaction.response.send_message(f"Auto-translation removed from {channel.mention}.", ephemeral=True)
+
+    @autotranslate.command(name="list", description="List passive translation channels")
+    @app_commands.default_permissions(manage_guild=True)
+    async def autotranslate_list(self, interaction: discord.Interaction) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        rules = await self.bot.store.list_channel_rules(interaction.guild_id)
+        if not rules:
+            await interaction.response.send_message("No auto-translation channels are configured.", ephemeral=True)
+            return
+        lines = []
+        for rule in rules:
+            targets = ", ".join(rule.target_languages)
+            source = rule.source_language or "auto"
+            lines.append(f"<#{rule.channel_id}> • `{source}` → `{targets}` • {rule.reply_mode} • {'on' if rule.enabled else 'off'}")
+        await interaction.response.send_message("\n".join(lines[:40]), ephemeral=True)
+
+    @guildconfig.command(name="set", description="Set server-wide defaults")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.autocomplete(default_target=language_autocomplete)
+    async def guildconfig_set(
+        self,
+        interaction: discord.Interaction,
+        default_target: str,
+        enabled: bool = True,
+        reaction_translation: bool = True,
+    ) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        code = normalize_language(default_target)
+        if not code or code == "auto":
+            await interaction.response.send_message("Invalid default target language.", ephemeral=True)
+            return
+        value = GuildSettings(
+            guild_id=interaction.guild_id,
+            enabled=enabled,
+            default_target=code,
+            reaction_enabled=reaction_translation,
+        )
+        await self.bot.store.save_guild(value)
+        await interaction.response.send_message(
+            f"Server translation is **{'enabled' if enabled else 'disabled'}**. Default target: **{language_name(code)}**. Flag-reaction translation: **{'on' if reaction_translation else 'off'}**.",
+            ephemeral=True,
+        )
+
+    @guildconfig.command(name="show", description="Show this server's translation defaults")
+    @app_commands.default_permissions(manage_guild=True)
+    async def guildconfig_show(self, interaction: discord.Interaction) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        value = await self.bot.store.get_guild(interaction.guild_id)
+        await interaction.response.send_message(
+            f"Translation: **{'enabled' if value.enabled else 'disabled'}**\n"
+            f"Default target: **{language_name(value.default_target)}** (`{value.default_target}`)\n"
+            f"Flag-reaction translation: **{'on' if value.reaction_enabled else 'off'}",
+            ephemeral=True,
+        )
+
+    @models.command(name="list", description="List installed Argos translation model paths")
+    async def models_list(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        pairs = sorted(await self.bot.engine.installed_pairs())
+        if not pairs:
+            await interaction.followup.send("No translation models are installed yet.", ephemeral=True)
+            return
+        text = "\n".join(f"`{a}` → `{b}`" for a, b in pairs)
+        if len(text) > 3800:
+            text = text[:3800] + "\n…"
+        await interaction.followup.send(f"Installed/available model paths:\n{text}", ephemeral=True)
+
+    @models.command(name="install", description="Install one direct Argos model pair on the VPS")
+    @app_commands.autocomplete(source=language_autocomplete, target=language_autocomplete)
+    async def models_install(self, interaction: discord.Interaction, source: str, target: str) -> None:
+        if not await self._require_owner(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            changed = await self.bot.engine.install_pair(source, target)
+            await interaction.followup.send(
+                "Model installed." if changed else "That translation path is already available.", ephemeral=True
+            )
+        except TranslationError as exc:
+            await interaction.followup.send(f"Model install failed: {exc}", ephemeral=True)
+
+    @app_commands.command(name="stats", description="Show this server's local translation usage counters")
+    @app_commands.default_permissions(manage_guild=True)
+    async def stats(self, interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = 30) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        usage = await self.bot.store.get_usage(interaction.guild_id, days)
+        await interaction.response.send_message(
+            f"Last **{days}** day(s): **{usage['translations']:,}** translations • **{usage['characters']:,}** characters • **{usage['errors']:,}** errors.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="performance", description="Show rolling translation latency for the progressive room pipeline")
+    @app_commands.default_permissions(manage_guild=True)
+    async def performance(self, interaction: discord.Interaction) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        snapshot = self.bot.engine.performance_snapshot()
+        if not snapshot:
+            await interaction.response.send_message(
+                "No progressive translation timing samples have been recorded since startup.",
+                ephemeral=True,
+            )
+            return
+        labels = {
+            "room_first_visible": "First visible",
+            "google_nmt": "Google NMT target",
+            "deepl_fast": "DeepL target",
+            "fastmt_batch": "Local FastMT hedge",
+            "gemini_quality": "Gemini contextual quality",
+            "google_tllm_quality": "Google Translation LLM quality",
+            "qwen_semantic": "Local Qwen semantic fallback",
+            "refine_fastmt": "Refined local MT",
+            "room_fast_finalized": "Fast-stage convergence",
+            "room_final_quality": "Final quality edit",
+        }
+        lines = []
+        for metric in (
+            "room_first_visible", "google_nmt", "deepl_fast", "fastmt_batch",
+            "gemini_quality", "google_tllm_quality", "qwen_semantic", "refine_fastmt",
+            "room_fast_finalized", "room_final_quality",
+        ):
+            data = snapshot.get(metric)
+            if not data:
+                continue
+            lines.append(
+                f"**{labels[metric]}:** median {data['median_ms']:.0f} ms • p95 {data['p95_ms']:.0f} ms • n={data['count']}"
+            )
+        await interaction.response.send_message(
+            "**Progressive translation performance (RAM-only, since startup)**\n" + "\n".join(lines),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="health", description="Show bot, SQLite, provider, and translation-engine status")
+    async def health(self, interaction: discord.Interaction) -> None:
+        latency_ms = round(self.bot.latency * 1000)
+        pairs = await self.bot.engine.installed_pairs()
+        qwen = await self.bot.engine.primary_status()
+        fastmt = await self.bot.engine.fastmt_status()
+        cloud = await self.bot.engine.cloud_statuses()
+        rooms = await self.bot.store.list_translation_rooms(interaction.guild_id) if interaction.guild_id else []
+        qwen_state = "ready" if qwen.ready else qwen.detail
+        cloud_lines = []
+        for provider in cloud:
+            latency = f" • last {provider.last_latency_ms:.0f} ms" if provider.last_latency_ms is not None else ""
+            cloud_lines.append(f"{provider.name}: **{provider.detail}**{latency}")
+        await interaction.response.send_message(
+            f"Discord: **online** ({latency_ms} ms)\nLocal SQLite: **online**\n"
+            f"Adaptive cloud boost: **{'enabled' if self.bot.settings.enable_cloud_boost else 'disabled'}** • fast mode **{self.bot.settings.fast_cloud_provider}**\n"
+            + "\n".join(cloud_lines) + "\n"
+            f"Local FastMT hedge: **{fastmt.detail}** • {fastmt.compute_type}\n"
+            f"Quality refinement: **{self.bot.settings.quality_refinement_mode}**\n"
+            f"Local Qwen3.5 safety tier: **{qwen_state}**\n"
+            f"Qwen model: **{'installed' if qwen.model_present else 'missing'}** • runtime: **{qwen.runtime}** ({'installed' if qwen.server_present else 'missing'})\n"
+            f"Application emoji bridge: **{'enabled' if self.bot.settings.enable_application_emoji_bridge else 'disabled'}** • mapped **{self.bot.app_emojis.mapped_count}**\n"
+            f"M2M100 fallback: **{'enabled' if self.bot.engine.m2m100.enabled else 'disabled'}**\n"
+            f"Argos installed fallback paths: **{len(pairs)}**\nTranslation rooms: **{len(rooms)}**",
+            ephemeral=True,
+        )
+
+
+async def setup(bot) -> None:
+    await bot.add_cog(AdminCog(bot))

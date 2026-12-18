@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+log = logging.getLogger(__name__)
+PAGE_SIZE = 10
+
+
+def known_guilds(bot) -> list[int]:
+    return sorted({guild.id for guild in bot.guilds} | set(bot.guild_controls))
+
+
+async def update_control(bot, guild_id: int, status: str, actor_id: int, reason: str = "") -> None:
+    await asyncio.to_thread(
+        bot.store.local.set_developer_control_sync, guild_id, status, actor_id, reason
+    )
+    if status == "active":
+        bot.guild_controls.pop(guild_id, None)
+    else:
+        bot.guild_controls[guild_id] = status
+    log.info("Developer action %s on guild %s by %s", status, guild_id, actor_id)
+
+
+class ActionConfirm(discord.ui.View):
+    def __init__(self, panel: DeveloperPanel, action: str, guild_id: int):
+        super().__init__(timeout=90)
+        self.panel = panel
+        self.action = action
+        self.guild_id = guild_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.panel.owner_id or not await self.panel.bot.developer_authorized(interaction.user):
+            await interaction.response.send_message("Developer access required.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        bot = self.panel.bot
+        guild = bot.get_guild(self.guild_id)
+        if self.action == "ban":
+            await update_control(bot, self.guild_id, "banned", interaction.user.id)
+        else:
+            await asyncio.to_thread(
+                bot.store.local.record_developer_action_sync,
+                self.guild_id, interaction.user.id, "leave",
+            )
+        await interaction.response.edit_message(
+            content=f"{self.action.title()} confirmed for server `{self.guild_id}`.",
+            embed=None, view=None,
+        )
+        if guild is not None:
+            try:
+                await guild.leave()
+            except discord.HTTPException:
+                log.exception("Could not leave guild %s", self.guild_id)
+                if self.action == "leave":
+                    await interaction.followup.send("Discord did not let the bot leave; check the bot logs.", ephemeral=True)
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(content="Cancelled. Run `/developer` to reopen the panel.", embed=None, view=None)
+        self.stop()
+
+
+class ServerSelect(discord.ui.Select):
+    def __init__(self, panel: DeveloperPanel, ids: list[int]):
+        options = []
+        for guild_id in ids:
+            guild = panel.bot.get_guild(guild_id)
+            name = guild.name if guild else "Not installed"
+            status = panel.bot.guild_controls.get(guild_id, "active")
+            options.append(discord.SelectOption(
+                label=name[:95], value=str(guild_id),
+                description=f"{guild_id} | {status}"[:100],
+                default=guild_id == panel.selected,
+            ))
+        super().__init__(placeholder="Select a server", options=options, min_values=1, max_values=1)
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        self.panel.selected = int(self.values[0])
+        await self.panel.show(interaction)
+
+
+class DeveloperPanel(discord.ui.View):
+    def __init__(self, bot, owner_id: int, selected: int | None = None):
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.owner_id = owner_id
+        self.selected = selected
+        self.page = 0
+        self._render_controls()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id or not await self.bot.developer_authorized(interaction.user):
+            await interaction.response.send_message("Developer access required.", ephemeral=True)
+            return False
+        return True
+
+    def _render_controls(self) -> None:
+        self.clear_items()
+        ids = known_guilds(self.bot)
+        if self.selected is None and ids:
+            self.selected = ids[0]
+        if self.selected in ids:
+            self.page = ids.index(self.selected) // PAGE_SIZE
+        self.page = min(self.page, max(0, (len(ids) - 1) // PAGE_SIZE))
+        window = ids[self.page * PAGE_SIZE:(self.page + 1) * PAGE_SIZE]
+        if window:
+            self.add_item(ServerSelect(self, window))
+
+        for label, style, handler, disabled in (
+            ("◀ Previous", discord.ButtonStyle.secondary, self.prev_page, self.page == 0),
+            ("Next ▶", discord.ButtonStyle.secondary, self.next_page, (self.page + 1) * PAGE_SIZE >= len(ids)),
+            ("Refresh", discord.ButtonStyle.secondary, self.refresh, False),
+            ("Pause / Resume", discord.ButtonStyle.primary, self.toggle_pause, self.selected is None),
+            ("Ban / Unban", discord.ButtonStyle.danger, self.toggle_ban, self.selected is None),
+            ("Remove bot", discord.ButtonStyle.danger, self.leave_guild, self.bot.get_guild(self.selected or 0) is None),
+            ("Audit log", discord.ButtonStyle.secondary, self.audit, self.selected is None),
+        ):
+            button = discord.ui.Button(label=label, style=style, disabled=disabled)
+            button.callback = handler
+            self.add_item(button)
+
+    async def details(self) -> discord.Embed:
+        ids = known_guilds(self.bot)
+        embed = discord.Embed(title="ToffeeTranslate · Developer", color=discord.Color.blurple())
+        embed.description = (
+            f"Connected servers: **{len(self.bot.guilds)}** · "
+            f"Suspended: **{sum(state == 'paused' for state in self.bot.guild_controls.values())}** · "
+            f"Banned: **{sum(state == 'banned' for state in self.bot.guild_controls.values())}**\n"
+            f"Page {self.page + 1}/{max(1, (len(ids) + PAGE_SIZE - 1) // PAGE_SIZE)}"
+        )
+        if self.selected is None:
+            embed.add_field(name="Server", value="No servers connected or blocked.", inline=False)
+            return embed
+        guild = self.bot.get_guild(self.selected)
+        state = self.bot.guild_controls.get(self.selected, "active")
+        name = guild.name if guild else "Not installed / not accessible"
+        embed.add_field(name="Selected server", value=f"**{name}**\nID: `{self.selected}`\nStatus: **{state}**", inline=False)
+        if guild is not None:
+            embed.add_field(name="Server information", value=f"Members: {guild.member_count or 'Unknown'}\nOwner ID: `{guild.owner_id}`")
+            rooms = await self.bot.store.list_translation_rooms(self.selected)
+            embed.add_field(name="Linked translation rooms", value=str(len(rooms)))
+        usage = await self.bot.store.get_usage(self.selected, 30)
+        embed.add_field(name="Last 30 days", value=(
+            f"Translations: **{usage['translations']:,}**\n"
+            f"Characters: **{usage['characters']:,}**\n"
+            f"Errors: **{usage['errors']:,}**"
+        ), inline=False)
+        embed.set_footer(text="Only the developer account can operate these controls. Changes persist in local SQLite.")
+        return embed
+
+    async def show(self, interaction: discord.Interaction) -> None:
+        self._render_controls()
+        await interaction.response.edit_message(embed=await self.details(), view=self)
+
+    async def prev_page(self, interaction: discord.Interaction) -> None:
+        self.page = max(0, self.page - 1)
+        ids = known_guilds(self.bot)
+        self.selected = ids[self.page * PAGE_SIZE] if ids else None
+        await self.show(interaction)
+
+    async def next_page(self, interaction: discord.Interaction) -> None:
+        ids = known_guilds(self.bot)
+        self.page = min(self.page + 1, max(0, (len(ids) - 1) // PAGE_SIZE))
+        self.selected = ids[self.page * PAGE_SIZE] if ids else None
+        await self.show(interaction)
+
+    async def refresh(self, interaction: discord.Interaction) -> None:
+        await self.show(interaction)
+
+    async def toggle_pause(self, interaction: discord.Interaction) -> None:
+        if self.selected is None:
+            return
+        state = self.bot.guild_controls.get(self.selected, "active")
+        if state == "banned":
+            await interaction.response.send_message("Unban this server before changing its service status.", ephemeral=True)
+            return
+        await update_control(self.bot, self.selected, "active" if state == "paused" else "paused", interaction.user.id)
+        await self.show(interaction)
+
+    async def toggle_ban(self, interaction: discord.Interaction) -> None:
+        if self.selected is None:
+            return
+        if self.bot.guild_controls.get(self.selected) == "banned":
+            await update_control(self.bot, self.selected, "active", interaction.user.id)
+            await self.show(interaction)
+            return
+        await interaction.response.edit_message(
+            content=f"**Ban server `{self.selected}`?** The bot will leave and block any future invitations until unbanned.",
+            embed=None, view=ActionConfirm(self, "ban", self.selected),
+        )
+
+    async def leave_guild(self, interaction: discord.Interaction) -> None:
+        if self.selected is None or self.bot.get_guild(self.selected) is None:
+            return
+        await interaction.response.edit_message(
+            content=f"**Leave server `{self.selected}`?** The server may invite the bot again. Its settings are retained.",
+            embed=None, view=ActionConfirm(self, "leave", self.selected),
+        )
+
+    async def audit(self, interaction: discord.Interaction) -> None:
+        if self.selected is None:
+            return
+        rows = await asyncio.to_thread(self.bot.store.local.list_developer_audit_sync, self.selected)
+        lines = [f"`{row['created_at']}` · {row['action']} · by `{row['actor_id']}`" for row in rows]
+        await interaction.response.send_message(
+            f"**Audit for `{self.selected}`**\n" + ("\n".join(lines) if lines else "No actions recorded."),
+            ephemeral=True,
+        )
+
+
+class DeveloperCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    @app_commands.command(name="developer", description="Open the private ToffeeTranslate developer control panel")
+    @app_commands.describe(guild_id="Optional server ID to inspect or block, even if the bot has left")
+    async def developer(self, interaction: discord.Interaction, guild_id: str | None = None) -> None:
+        if not await self.bot.developer_authorized(interaction.user):
+            await interaction.response.send_message("Developer access required.", ephemeral=True)
+            return
+        selected = None
+        if guild_id is not None:
+            if not guild_id.isascii() or not guild_id.isdecimal() or not (1 <= int(guild_id) < 2**64):
+                await interaction.response.send_message("Provide a valid numeric Discord server ID.", ephemeral=True)
+                return
+            selected = int(guild_id)
+        panel = DeveloperPanel(self.bot, interaction.user.id, selected)
+        await interaction.response.send_message(embed=await panel.details(), view=panel, ephemeral=True)
+
+
+async def setup(bot) -> None:
+    await bot.add_cog(DeveloperCog(bot))
