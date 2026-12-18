@@ -451,3 +451,18 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.destination.fetch_message = AsyncMock()
         await self.cog._refresh_room_message(1, 10, 100, version=2)
         self.destination.fetch_message.assert_not_awaited()
+
+    async def test_failed_late_send_cleanup_preserves_mapping_for_reconnect(self):
+        self.store.get_bridge_message_links_for_destination.return_value = []
+        async def send(**kwargs):
+            await self.cog._handle_room_delete(1, 10, 100)
+            return SimpleNamespace(id=501)
+        self.webhook.send.side_effect = send
+        self.webhook.delete_message.side_effect = PermissionError("webhook denied")
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Late translation", translated=False,
+            prepared_attachments=(),
+        )
+        self.store.mark_pending_room_deletion.assert_awaited_once_with(1, 10, 100, False)
+        self.store.replace_bridge_message_links.assert_awaited_once_with(1, 10, 100, 20, [501])
+        self.store.finish_pending_room_deletion.assert_not_awaited()

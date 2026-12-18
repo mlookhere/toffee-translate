@@ -36,7 +36,10 @@ class ProgressivePipelineTests(unittest.TestCase):
         section = text[text.index("    async def _finish_room_message"):text.index("    async def _safe_send_pretranslated_room_copy")]
         self.assertIn("await fast_job.final()", section)
         self.assertIn("await quality_task", section)
-        self.assertIn("webhook.edit_message", section)
+        self.assertIn("self._edit_existing_room_copy(", section)
+        editor = text[text.index("    async def _edit_existing_room_copy"):text.index("    async def _after_room_copy_delivery")]
+        self.assertIn("await webhook.edit_message", editor)
+        self.assertIn("self._room_delivery_current", editor)
         self.assertIn("_translation_tier", section)
         self.assertIn("_room_versions", section)
         self.assertIn("room_final_quality", section)

@@ -799,7 +799,17 @@ class ListenerCog(commands.Cog):
                     *key, destination_member.channel_id, sent_ids,
                 )
         if not current:
-            await self._delete_room_webhook_messages(webhook, key[0], destination_member.channel_id, sent_ids)
+            failed = await self._delete_room_webhook_messages(webhook, key[0], destination_member.channel_id, sent_ids)
+            if failed and self._room_deleted.get(key):
+                # A send can return after the deletion transaction already completed.
+                # Retain any surviving late copies so reconnect recovery can remove them.
+                async with self._room_group_lock(key):
+                    existing = await self.bot.store.get_bridge_message_links_for_destination(
+                        *key, destination_member.channel_id,
+                    )
+                    ids = list(dict.fromkeys([link.translated_message_id for link in existing] + failed))
+                    await self.bot.store.mark_pending_room_deletion(*key, False)
+                    await self.bot.store.replace_bridge_message_links(*key, destination_member.channel_id, ids)
             return
 
         await self._after_room_copy_delivery(
