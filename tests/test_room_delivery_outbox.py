@@ -167,7 +167,7 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501)
         self.store.mark_room_delivery_uncertain_sync(claim.key)
         self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (0, 1))
-        self.assertEqual(self.store.terminal_room_destinations(claim.key[:3]), {20})
+        self.assertEqual(self.store.terminal_room_destinations_sync(claim.key[:3]), {20})
         self.assertEqual(self.store.get_bridge_origin_for_translated_sync(1, 501).origin_message_id, 100)
         self.assertEqual(self.store.claim_room_delivery_sync(1, 20, 0).origin_message_id, 101)
         self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (0, 0))
@@ -182,7 +182,7 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.assertEqual(reopened.reconcile_room_deliveries_sync(0), (0, 1))
         self.assertEqual(reopened.enqueue_room_deliveries_sync(1, 10, 100), 0)
         self.assertIsNone(reopened.claim_room_delivery_sync(1, 20, 0))
-        self.assertEqual(reopened.terminal_room_destinations(claim.key[:3]), {20})
+        self.assertEqual(reopened.terminal_room_destinations_sync(claim.key[:3]), {20})
 
     def test_complete_uncertain_receipts_resolve_as_success(self):
         self.store.enqueue_room_deliveries_sync(1, 10, 100)
@@ -191,7 +191,7 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.acknowledge_room_delivery_part_sync(claim.key, 0, 501)
         self.store.mark_room_delivery_uncertain_sync(claim.key)
         self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (1, 0))
-        self.assertEqual(self.store.terminal_room_destinations(claim.key[:3]), set())
+        self.assertEqual(self.store.terminal_room_destinations_sync(claim.key[:3]), set())
 
     def test_expired_pending_work_retires_but_active_claim_is_untouched(self):
         from translator_bot.db import ROOM_DELIVERY_MAX_AGE_SECONDS
@@ -201,7 +201,7 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.assertEqual(self.store.reconcile_room_deliveries_sync(now - 1), (0, 0))
         self.assertEqual(self.store.reconcile_room_deliveries_sync(now), (0, 1))
         self.assertEqual([row.key for row in self.store.list_room_deliveries_sync()], [claim.key])
-        self.assertEqual(self.store.terminal_room_destinations(claim.key[:3]), {30})
+        self.assertEqual(self.store.terminal_room_destinations_sync(claim.key[:3]), {30})
 
     def test_changed_scope_does_not_resume_uncertain_receipts(self):
         self.store.enqueue_room_deliveries_sync(1, 10, 100)
@@ -211,4 +211,4 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.mark_room_delivery_uncertain_sync(claim.key)
         self.store.set_translation_room_channel_language_sync(1, 20, "es")
         self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (0, 1))
-        self.assertEqual(self.store.terminal_room_destinations(claim.key[:3]), {20})
+        self.assertEqual(self.store.terminal_room_destinations_sync(claim.key[:3]), {20})
