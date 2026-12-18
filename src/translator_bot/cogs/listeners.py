@@ -131,14 +131,17 @@ class ListenerCog(commands.Cog):
                 if len(message.content or "") <= self.bot.settings.max_translation_chars:
                     key = (message.guild.id, message.channel.id, message.id)
                     async with self._room_group_lock(key):
-                        if self._room_deleted.get(key) or key in self._room_versions:
+                        if self._room_deleted.get(key):
                             return
+                        # An edit event may precede completion of gateway intake.
+                        # Durable enqueue, not the in-memory generation, deduplicates.
+                        previously_seen = key in self._room_versions
                         if not await self.bot.store.enqueue_room_deliveries(*key):
                             return
                         if self._room_deleted.get(key):
                             await self.bot.store.cancel_pending_room_deliveries(key)
                             return
-                        self._room_versions[key] = 1
+                        self._room_versions.setdefault(key, 1)
                     history = self._room_context.setdefault(
                         room.room_id,
                         deque(maxlen=max(1, self.bot.settings.qwen_context_messages or 1)),
@@ -149,7 +152,8 @@ class ListenerCog(commands.Cog):
                         compact = " ".join((message.content or "").split())
                         if compact:
                             history.append(f"{author}: {compact[:700]}")
-                    self._room_dispatch_inputs.set(key, (message, context_snapshot))
+                    if not previously_seen and self._room_versions.get(key) == 1:
+                        self._room_dispatch_inputs.set(key, (message, context_snapshot))
                     self._room_dispatch_wake.set()
                 else:
                     log.warning(
@@ -287,10 +291,13 @@ class ListenerCog(commands.Cog):
 
         async with lock:
             try:
-                delivered = await self._send_pretranslated_room_copy(
-                    message, room, member, before_send=before_send, on_rejected=on_rejected,
-                    on_accepted=on_accepted, **kwargs,
-                )
+                # Bound SDK rate-limit/network waits. If a request may have gone
+                # out, cancellation is an uncertain outcome, never a blind retry.
+                async with asyncio.timeout(60):
+                    delivered = await self._send_pretranslated_room_copy(
+                        message, room, member, before_send=before_send, on_rejected=on_rejected,
+                        on_accepted=on_accepted, **kwargs,
+                    )
                 if claim is not None:
                     async with self._room_group_lock(key[:3]):
                         if await self.bot.store.finish_mapped_room_delivery(key):
@@ -1612,17 +1619,16 @@ class ListenerCog(commands.Cog):
                 return
             members = await self.bot.store.list_translation_room_channels(room.room_id)
             terminal = await self.bot.store.terminal_room_destinations(key)
-            members = [member for member in members if member.channel_id not in terminal]
             queued = await self.bot.store.has_room_deliveries(key)
-            if queued:
-                # An initial delivery is still pending or unresolved. Edit only
-                # completed views; the dispatcher fetches the latest source for others.
-                links = await self.bot.store.get_bridge_message_links(*key)
-                mapped = {link.destination_channel_id for link in links}
-                members = [
-                    member for member in members if member.channel_id == channel_id
-                    or (member.channel_id in mapped and not await self.bot.store.has_room_deliveries(key, member.channel_id))
-                ]
+            links = await self.bot.store.get_bridge_message_links(*key)
+            mapped = {link.destination_channel_id for link in links}
+            # An edit is not a new message. Never introduce historical content into
+            # newly linked channels or recreate a cancelled initial delivery.
+            members = [
+                member for member in members if member.channel_id == channel_id
+                or (member.channel_id in mapped and member.channel_id not in terminal
+                    and not await self.bot.store.has_room_deliveries(key, member.channel_id))
+            ]
             if not await self.bot.store.pending_room_edit_scope_matches(*key):
                 # A room was reconfigured since this edit was recorded. Do not
                 # replay historical text into newly linked or reassigned channels.
@@ -1633,8 +1639,11 @@ class ListenerCog(commands.Cog):
             )
             if delivered and not queued:
                 await self._discard_room_edit(key, version)
-        except discord.NotFound:
-            await self._handle_room_delete(*key)
+        except discord.NotFound as exc:
+            if getattr(exc, "code", None) == 10008:
+                await self._handle_room_delete(*key)
+            else:
+                log.warning("Could not resolve original for pending edit %s: %s", key, exc)
         except Exception:
             log.exception("Failed to refresh translation-room edit for message %s", message_id)
 
@@ -1702,7 +1711,7 @@ class ListenerCog(commands.Cog):
             if copies_deleted and origin_deleted and not await self.bot.store.has_room_deliveries(key):
                 await self.bot.store.finish_pending_room_deletion(*key)
             else:
-                log.warning("Room deletion remains pending for %s; restore permissions and reconnect/restart to retry", key)
+                log.warning("Room deletion remains pending for %s; automatic recovery will retry", key)
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:

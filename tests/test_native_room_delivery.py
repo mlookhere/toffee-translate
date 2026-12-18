@@ -1,6 +1,6 @@
 import ast
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, deque
 from weakref import WeakValueDictionary
 import io
 import logging
@@ -54,7 +54,7 @@ def isolated_listener():
         "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
         "_discard_room_edit", "_recover_room_lifecycle", "on_resumed", "_room_route_active",
         "_retain_partial_room_delivery", "_delete_room_channel_messages", "_deliver_queued_room_copy", "_dispatch_room_batch",
-        "_valid_room_translation", "_remember_room_results", "_finish_room_message", "_reconcile_room_deliveries",
+        "_valid_room_translation", "_remember_room_results", "_finish_room_message", "_reconcile_room_deliveries", "on_message",
     }
     methods = [node for node in listener.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in selected]
     for method in methods:
@@ -74,7 +74,7 @@ def isolated_listener():
         "discord": discord, "io": io, "time": time, "log": logging.getLogger(__name__),
         "room_chunks": room_chunks, "room_body": room_body, "room_description": room_description,
         "attachment_fallback": attachment_fallback, "PreparedAttachment": PreparedAttachment,
-        "asyncio": asyncio, "defaultdict": defaultdict, "BRIDGE_CONTENT_LIMIT": 1950,
+        "asyncio": asyncio, "defaultdict": defaultdict, "deque": deque, "BRIDGE_CONTENT_LIMIT": 1950,
         "is_translatable_message": is_translatable_message, "TranslationError": ValueError,
     }
     exec(compile("from __future__ import annotations\n" + ast.unparse(module), "listeners_delivery_subset.py", "exec"), scope)
@@ -685,7 +685,9 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         key = (1, 10, 100)
         self.cog._room_versions[key] = 2
         self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True))
-        self.destination.fetch_message = AsyncMock(side_effect=FileNotFoundError("deleted"))
+        error = FileNotFoundError("deleted")
+        error.code = 10008
+        self.destination.fetch_message = AsyncMock(side_effect=error)
         await self.cog._refresh_room_message(*key, version=2)
         self.store.finish_pending_room_edit.assert_awaited_once_with(*key)
         self.webhook.send.assert_not_awaited()
@@ -1123,3 +1125,51 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.webhook.send.assert_not_awaited()
         self.webhook.edit_message.assert_not_awaited()
+
+    async def test_edit_never_backfills_newly_linked_or_unmapped_channels(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        room = SimpleNamespace(enabled=True, room_id=1)
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=room)
+        self.message.webhook_id = None
+        self.message.author.bot = False
+        self.message.author.id = 123
+        self.destination.fetch_message = AsyncMock(return_value=self.message)
+        self.store.get_user = AsyncMock(return_value=SimpleNamespace(opt_out=False))
+        members = [SimpleNamespace(channel_id=cid, enabled=True) for cid in (10, 20, 30)]
+        self.store.list_translation_room_channels = AsyncMock(return_value=members)
+        self.store.get_bridge_message_links.return_value = [SimpleNamespace(destination_channel_id=20)]
+        self.cog._broadcast_room_message = AsyncMock(return_value=True)
+        await self.cog._refresh_room_message(*key, version=2)
+        self.assertEqual(self.cog._broadcast_room_message.await_args.args[2], members[:2])
+
+    async def test_edit_unknown_channel_does_not_cascade_delete(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True))
+        error = FileNotFoundError("unknown channel")
+        error.code = 10003
+        self.destination.fetch_message = AsyncMock(side_effect=error)
+        self.cog._handle_room_delete = AsyncMock()
+        await self.cog._refresh_room_message(*key, version=2)
+        self.cog._handle_room_delete.assert_not_awaited()
+        self.store.finish_pending_room_edit.assert_not_awaited()
+
+    async def test_early_edit_does_not_drop_initial_intake_or_cache_stale_content(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 2
+        self.cog._room_context = {}
+        self.bot.user = SimpleNamespace(id=999)
+        self.bot.settings.max_translation_chars = 4000
+        self.bot.settings.qwen_context_messages = 0
+        self.message.webhook_id = None
+        self.message.author.bot = False
+        self.message.author.id = 123
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True, room_id=1))
+        self.store.get_user = AsyncMock(return_value=SimpleNamespace(opt_out=False))
+        self.store.enqueue_room_deliveries = AsyncMock(return_value=1)
+        await self.cog.on_message(self.message)
+        self.store.enqueue_room_deliveries.assert_awaited_once_with(*key)
+        self.assertIsNone(self.cog._room_dispatch_inputs.get(key))
+        self.assertEqual(self.cog._room_versions[key], 2)
+        self.assertTrue(self.cog._room_dispatch_wake.is_set())

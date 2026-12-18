@@ -288,6 +288,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE pending_room_edits ADD COLUMN room_scope TEXT NOT NULL DEFAULT ''")
             outbox_columns = {row["name"] for row in conn.execute("PRAGMA table_info(room_delivery_outbox)")}
             if "expected_parts" not in outbox_columns:
+                # Older draft schemas did not distinguish prepared requests.
+                conn.execute("UPDATE room_delivery_outbox SET state='uncertain' WHERE state='sending'")
                 conn.execute("ALTER TABLE room_delivery_outbox ADD COLUMN expected_parts INTEGER NOT NULL DEFAULT 0")
             if "queued_at" not in outbox_columns:
                 conn.execute("ALTER TABLE room_delivery_outbox ADD COLUMN queued_at REAL NOT NULL DEFAULT 0")
@@ -1063,8 +1065,28 @@ class LocalStore:
             ).rowcount == 1
 
     def recover_room_delivery_claims_sync(self) -> int:
-        """Call once at process startup before any delivery workers start."""
+        """Recover claims before starting workers; retry only provably unsent claims."""
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            # prepare_room_delivery_parts is committed before the first webhook
+            # request. A zero count and no receipts prove no send was attempted.
+            conn.execute(
+                """
+                UPDATE room_delivery_outbox SET state='pending', available_at=0
+                WHERE state='sending' AND expected_parts=0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM bridge_message_links l WHERE l.guild_id=room_delivery_outbox.guild_id
+                        AND l.origin_channel_id=room_delivery_outbox.origin_channel_id
+                        AND l.origin_message_id=room_delivery_outbox.origin_message_id
+                        AND l.destination_channel_id=room_delivery_outbox.destination_channel_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pending_room_deletions d WHERE d.guild_id=room_delivery_outbox.guild_id
+                        AND d.origin_channel_id=room_delivery_outbox.origin_channel_id
+                        AND d.origin_message_id=room_delivery_outbox.origin_message_id
+                  )
+                """
+            )
             return conn.execute("UPDATE room_delivery_outbox SET state='uncertain' WHERE state='sending'").rowcount
 
     @staticmethod

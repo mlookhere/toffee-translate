@@ -42,6 +42,7 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
     def test_restart_quarantines_inflight_and_never_blindly_retries(self):
         self.store.enqueue_room_deliveries_sync(1, 10, 100)
         first = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.prepare_room_delivery_parts_sync(first.key, 2)
         reopened = LocalStore(self.path)
         reopened.initialize_sync()
         self.assertEqual(reopened.recover_room_delivery_claims_sync(), 1)
@@ -212,3 +213,21 @@ class RoomDeliveryOutboxTests(unittest.TestCase):
         self.store.set_translation_room_channel_language_sync(1, 20, "es")
         self.assertEqual(self.store.reconcile_room_deliveries_sync(0), (0, 1))
         self.assertEqual(self.store.terminal_room_destinations_sync(claim.key[:3]), {20})
+
+    def test_restart_requeues_claim_that_never_reached_request_preparation(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.assertEqual(claim.expected_parts, 0)
+        reopened = LocalStore(self.path)
+        reopened.initialize_sync()
+        self.assertEqual(reopened.recover_room_delivery_claims_sync(), 0)
+        retry = reopened.claim_room_delivery_sync(1, 20, 0)
+        self.assertEqual(retry.key, claim.key)
+        self.assertEqual(retry.attempts, 2)
+
+    def test_restart_does_not_retry_unsent_claim_for_deleted_original(self):
+        self.store.enqueue_room_deliveries_sync(1, 10, 100)
+        claim = self.store.claim_room_delivery_sync(1, 20, 0)
+        self.store.mark_pending_room_deletion_sync(1, 10, 100, False)
+        self.assertEqual(self.store.recover_room_delivery_claims_sync(), 1)
+        self.assertIsNone(self.store.claim_room_delivery_sync(1, 20, 0))
