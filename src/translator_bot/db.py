@@ -5,7 +5,7 @@ import json
 import logging
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Iterator
@@ -83,7 +83,7 @@ class BridgeWebhook:
     guild_id: int
     channel_id: int
     webhook_id: int
-    webhook_token: str
+    webhook_token: str = field(repr=False)
 
 
 @dataclass(slots=True)

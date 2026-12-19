@@ -190,7 +190,7 @@ class M2M100Fallback:
                     "M2M100 dependencies are missing. Re-run `scripts\\install.ps1`."
                 ) from exc
             except Exception as exc:
-                raise ModelUnavailable(f"Could not load the M2M100 fallback model: {exc}") from exc
+                raise ModelUnavailable(f"Could not load the M2M100 fallback model ({type(exc).__name__}).") from exc
 
     def _load_sync(self) -> None:
         import torch
@@ -235,7 +235,7 @@ class M2M100Fallback:
             except TranslationError:
                 raise
             except Exception as exc:
-                raise TranslationError(f"M2M100 failed to translate {source} → {target}: {exc}") from exc
+                raise TranslationError(f"M2M100 failed to translate {source} → {target} ({type(exc).__name__}).") from exc
 
     def _translate_sync(self, text: str, source: str, target: str) -> str:
         tokenizer = self._tokenizer
@@ -507,7 +507,7 @@ class ArgosEngine:
         except LanguageDetectionError:
             raise
         except Exception as exc:
-            raise LanguageDetectionError(f"Language confidence detection failed: {exc}") from exc
+            raise LanguageDetectionError(f"Language confidence detection failed ({type(exc).__name__}).") from exc
 
     async def translate(
         self,
@@ -566,7 +566,7 @@ class ArgosEngine:
                 self._cache.set(cache_key, result)
                 return result
             except QwenError as exc:
-                backend_errors.append(f"Qwen: {exc}")
+                backend_errors.append(f"Qwen: {type(exc).__name__}")
                 log.warning(
                     "Qwen primary unavailable for %s -> %s (%s); trying local MT fallbacks",
                     source_code, target_code, exc,
@@ -584,7 +584,7 @@ class ArgosEngine:
                 self._cache.set(cache_key, result)
                 return result
             except TranslationError as exc:
-                backend_errors.append(f"M2M100: {exc}")
+                backend_errors.append(f"M2M100: {type(exc).__name__}")
                 log.warning(
                     "M2M100 fallback failed for %s -> %s (%s); trying Argos",
                     source_code, target_code, exc,
@@ -607,7 +607,7 @@ class ArgosEngine:
             self._cache.set(cache_key, result)
             return result
         except (ModelUnavailable, TranslationTimedOut, TranslationError) as exc:
-            backend_errors.append(f"Argos: {exc}")
+            backend_errors.append(f"Argos: {type(exc).__name__}")
             raise TranslationError(
                 f"No local translation engine succeeded for {source_code} → {target_code}. "
                 + " | ".join(backend_errors)
@@ -717,7 +717,7 @@ class ArgosEngine:
                     self._cache.set(cache_key(target_code), result)
                     return target_code, result
             except (ModelUnavailable, TranslationTimedOut, TranslationError) as exc:
-                backend_errors.append(f"Argos-installed: {exc}")
+                backend_errors.append(f"Argos-installed: {type(exc).__name__}")
 
             if self.m2m100.supports(source_code, target_code):
                 try:
@@ -730,7 +730,7 @@ class ArgosEngine:
                     self._cache.set(cache_key(target_code), result)
                     return target_code, result
                 except TranslationError as exc:
-                    backend_errors.append(f"M2M100: {exc}")
+                    backend_errors.append(f"M2M100: {type(exc).__name__}")
 
             # Last resort: allow the existing Argos auto-install behavior only after
             # the ready local engines have been tried.
@@ -750,7 +750,7 @@ class ArgosEngine:
                 self._cache.set(cache_key(target_code), result)
                 return target_code, result
             except (ModelUnavailable, TranslationTimedOut, TranslationError) as exc:
-                backend_errors.append(f"Argos: {exc}")
+                backend_errors.append(f"Argos: {type(exc).__name__}")
                 log.warning(
                     "No translation engine succeeded for room fan-out %s -> %s: %s",
                     source_code, target_code, " | ".join(backend_errors),
@@ -1257,7 +1257,7 @@ class ArgosEngine:
                     f"Translation exceeded {self.timeout_seconds}s. Try a shorter message or retry."
                 ) from exc
             except Exception as exc:
-                raise TranslationError(f"Argos failed to translate {source_code} → {target_code}: {exc}") from exc
+                raise TranslationError(f"Argos failed to translate {source_code} → {target_code} ({type(exc).__name__}).") from exc
 
     async def can_translate(self, source: str, target: str) -> bool:
         def _check() -> bool:

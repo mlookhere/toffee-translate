@@ -283,7 +283,10 @@ class TranslatorBot(commands.Bot):
 def main() -> None:
     settings = Settings.load()
     os.environ.setdefault("ARGOS_DEVICE_TYPE", os.getenv("ARGOS_DEVICE_TYPE", "cpu"))
-    configure_logging(settings.log_dir, settings.log_level)
+    configure_logging(settings.log_dir, settings.log_level, secrets=(
+        settings.discord_token, settings.google_translate_api_key,
+        settings.deepl_api_key, settings.gemini_api_key,
+    ))
     bot = TranslatorBot(settings)
     bot.run(settings.discord_token, log_handler=None)
 

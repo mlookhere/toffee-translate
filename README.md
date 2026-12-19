@@ -226,7 +226,7 @@ Not persisted:
 - conversation history used for translation context
 - cloud prompts/responses
 
-The bot cannot control provider-side processing. Read `CLOUD_PRIVACY_AND_TERMS.md` before enabling any cloud provider.
+Application logging removes configured credentials, webhook URL tokens, raw exception messages and provider error bodies before queueing records. Diagnostic locations, error types and HTTP codes remain available. External model-runtime logs and historical log files are separate; restrict access to them, and never upload them without review. The bot cannot control provider-side processing. Read `CLOUD_PRIVACY_AND_TERMS.md` before enabling any cloud provider.
 
 ## Permissions
 

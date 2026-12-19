@@ -206,11 +206,11 @@ class QwenLocalTranslator:
                 raw_bytes = await response.read()
                 raw = raw_bytes.decode("utf-8", errors="replace")
                 if response.status >= 400:
-                    raise QwenError(f"{label} HTTP {response.status}: {raw[:500]}")
+                    raise QwenError(f"{label} HTTP {response.status}.")
         except asyncio.TimeoutError as exc:
             raise QwenTimedOut(f"{label} request exceeded {timeout:.0f}s") from exc
         except aiohttp.ClientError as exc:
-            raise QwenUnavailable(f"{label} is unreachable at {self.endpoint}: {exc}") from exc
+            raise QwenUnavailable(f"{label} is unreachable ({type(exc).__name__}).") from exc
 
         if "\ufffd" in raw:
             raise QwenError(f"{label} returned malformed UTF-8; using a fallback engine.")
@@ -219,7 +219,7 @@ class QwenLocalTranslator:
         try:
             value = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise QwenError(f"{label} returned invalid JSON: {raw[:500]}") from exc
+            raise QwenError(f"{label} returned invalid JSON.") from exc
         if not isinstance(value, dict):
             raise QwenError(f"{label} returned an unexpected JSON payload.")
         return value
@@ -502,7 +502,7 @@ class QwenLocalTranslator:
         try:
             obj = json.loads(text[left:right + 1])
         except json.JSONDecodeError as exc:
-            raise QwenError(f"Qwen fan-out returned invalid JSON: {text[:500]}") from exc
+            raise QwenError(f"Qwen fan-out returned invalid JSON.") from exc
         if not isinstance(obj, dict):
             raise QwenError("Qwen fan-out returned a non-object JSON value.")
         result: dict[str, str] = {}
@@ -567,7 +567,7 @@ class QwenLocalTranslator:
         try:
             content = response["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise QwenError(f"Unexpected local Qwen runtime response: {str(response)[:600]}") from exc
+            raise QwenError(f"Unexpected local Qwen runtime response.") from exc
         return self._clean_output(str(content), text)
 
     async def semantic_rewrite(
@@ -623,7 +623,7 @@ class QwenLocalTranslator:
         try:
             content = response["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise QwenError(f"Unexpected local Qwen semantic response: {str(response)[:600]}") from exc
+            raise QwenError(f"Unexpected local Qwen semantic response.") from exc
         return self._clean_output(str(content), text)
 
     async def translate_many(
@@ -681,7 +681,7 @@ class QwenLocalTranslator:
                     break
                 if isinstance(exc, QwenError):
                     raise
-                raise QwenError(f"Unexpected local Qwen runtime response during fan-out: {exc}") from exc
+                raise QwenError(f"Unexpected local Qwen runtime response during fan-out.") from exc
 
             batch_missing: list[str] = []
             for slot, code in slots.items():
