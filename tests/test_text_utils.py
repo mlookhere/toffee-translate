@@ -20,6 +20,26 @@ class TextUtilsTests(unittest.TestCase):
         self.assertTrue(all(len(chunk) <= 300 for chunk in chunks))
         self.assertEqual(" ".join(chunks).replace("  ", " "), text.replace("  ", " "))
 
+    def test_chunk_keeps_urls_and_discord_tokens_intact(self):
+        tokens = [
+            "https://example.org/" + "a" * 38,
+            "<@123456789012345678>",
+            "<a:wave:123456789012345678>",
+            "<t:1234567890:R>",
+            "```python\nprint('hello world')\n```",
+        ]
+        for token in tokens:
+            with self.subTest(token=token):
+                chunks = chunk_text("x" * 30 + " " + token + " " + "y" * 70, 60)
+                self.assertTrue(all(len(chunk) <= 60 for chunk in chunks))
+                self.assertTrue(any(token in chunk for chunk in chunks))
+
+    def test_oversized_token_still_respects_message_limit(self):
+        text = "https://example.org/" + "x" * 150
+        chunks = chunk_text(text, 60)
+        self.assertTrue(all(len(chunk) <= 60 for chunk in chunks))
+        self.assertEqual("".join(chunks), text)
+
     def test_translatable(self):
         self.assertTrue(is_translatable_message("hola mundo"))
         self.assertFalse(is_translatable_message("https://example.com"))
