@@ -77,8 +77,14 @@ async def set_language_access(bot, interaction, selection, enabled):
         if chosen is None:
             raise ValueError(unavailable)
         channel_id, language, role_id = chosen
+        if guild.me is None:
+            raise ValueError(unavailable)
+        bot_id = guild.me.id
+        # REST members resolve roles through their parent guild. Fetch a fresh
+        # guild rather than combining fresh members with gateway-cached roles.
+        guild = await bot.fetch_guild(guild.id)
         channels = await _fresh_setup_channels(guild)
-        roles = {role.id: role for role in await guild.fetch_roles()}
+        roles = {role.id: role for role in guild.roles}
         primary = channels.get(interaction.channel_id)
         target = channels.get(channel_id)
         role = roles.get(role_id)
@@ -88,13 +94,12 @@ async def set_language_access(bot, interaction, selection, enabled):
                 or default is None or not default.permissions.view_channel
                 or not default.permissions.read_message_history):
             raise ValueError(unavailable)
-        if (role is None or role.id == guild.id or role.managed or role.permissions.value != 0
-                or guild.me is None):
+        if role is None or role.id == guild.id or role.managed or role.permissions.value != 0:
             raise ValueError(unavailable)
 
         # REST member lookups do not require the privileged Guild Members intent.
         member = await guild.fetch_member(interaction.user.id)
-        bot_member = await guild.fetch_member(guild.me.id)
+        bot_member = await guild.fetch_member(bot_id)
         if member.bot or member.pending or member.is_timed_out():
             raise ValueError(unavailable)
         if not (primary.permissions_for(member).view_channel

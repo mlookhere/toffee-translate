@@ -536,7 +536,7 @@ class GuidedSetupView(discord.ui.View):
                         await self.bot.store.room_access_revision(self.guild_id) != self.access_revision):
                     raise ValueError("Language access changed after preview. Run /setup again.")
                 destinations = list(self.destinations)
-                resolved = await _fresh_setup_channels(interaction.guild) if self.creation else None
+                resolved = await _fresh_setup_channels(interaction.guild)
                 snapshot, _, channels = await _setup_preview(
                     self.bot, interaction, self.primary_id, self.primary_language, destinations, resolved=resolved,
                 )
@@ -585,7 +585,7 @@ class GuidedSetupView(discord.ui.View):
                         raise ValueError("The room changed after preview. Run /setup again.")
                 for channel_id in (self.primary_id, *(item[0] for item in destinations)):
                     await self.bot.bridge_webhooks.ensure_with_retry(channels[channel_id])
-                resolved = await _fresh_setup_channels(interaction.guild) if self.creation else None
+                resolved = await _fresh_setup_channels(interaction.guild)
                 snapshot, _, _ = await _setup_preview(
                     self.bot, interaction, self.primary_id, self.primary_language, destinations, resolved=resolved,
                 )

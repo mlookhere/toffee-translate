@@ -26,7 +26,8 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
             channel.id = channel_id
             channel.permissions_for.return_value = discord.Permissions.all()
             self.channels[channel_id] = channel
-        guild = SimpleNamespace(id=100, me=self.member, get_channel=self.channels.get)
+        guild = SimpleNamespace(id=100, me=self.member, get_channel=self.channels.get,
+                                fetch_channels=AsyncMock(side_effect=lambda: list(self.channels.values())))
         self.interaction = SimpleNamespace(
             guild=guild, guild_id=100, user=self.user,
             response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
@@ -98,6 +99,23 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         view = await self.view()
         self.channels[2].permissions_for.return_value = discord.Permissions.none()
         await view.confirm.callback(self.interaction)
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_rest_channel_missing_despite_cached_channel_blocks_confirmation(self):
+        view = await self.view()
+        self.interaction.guild.fetch_channels.return_value = [self.channels[1]]
+        self.interaction.guild.fetch_channels.side_effect = None
+        await view.confirm.callback(self.interaction)
+        self.bot.bridge_webhooks.ensure_with_retry.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_rest_channel_removed_during_webhook_preparation_blocks_commit(self):
+        view = await self.view()
+        self.interaction.guild.fetch_channels.side_effect = [
+            list(self.channels.values()), [self.channels[1]],
+        ]
+        await view.confirm.callback(self.interaction)
+        self.assertEqual(self.bot.bridge_webhooks.ensure_with_retry.await_count, 2)
         self.bot.store.link_translation_channels.assert_not_awaited()
 
     async def test_changed_room_after_preview_blocks_commit(self):

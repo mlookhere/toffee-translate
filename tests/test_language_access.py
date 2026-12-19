@@ -51,7 +51,7 @@ class LanguageAccessTests(unittest.IsolatedAsyncioTestCase):
         self.guild = SimpleNamespace(
             id=100, default_role=self.default, me=self.member,
             fetch_channels=AsyncMock(return_value=list(self.channels.values())),
-            fetch_roles=AsyncMock(return_value=[self.default, self.role, self.high]),
+            roles=[self.default, self.role, self.high],
             fetch_member=AsyncMock(side_effect=lambda member_id: self.user if member_id == 10 else self.member),
         )
         self.interaction = SimpleNamespace(
@@ -62,6 +62,7 @@ class LanguageAccessTests(unittest.IsolatedAsyncioTestCase):
         self.row = (2, "ko", 50)
         self.choice = access_choice(*self.row)
         self.bot = SimpleNamespace(guild_access_allowed=lambda _: True,
+            fetch_guild=AsyncMock(return_value=self.guild),
             store=SimpleNamespace(list_room_language_roles=AsyncMock(return_value=[self.row])))
 
     async def change(self, enabled=True):
@@ -137,6 +138,27 @@ class LanguageAccessTests(unittest.IsolatedAsyncioTestCase):
         self.interaction.permissions = discord.Permissions.none()
         with self.assertRaises(ValueError):
             await self.change()
+        self.assert_no_mutation()
+
+    async def test_fresh_guild_role_state_overrides_gateway_cache(self):
+        cached_guild = self.guild
+        # The gateway still reports a safe role, but the REST guild reports
+        # that its privileges have changed.
+        privileged_role = MagicMock(spec=discord.Role)
+        privileged_role.id = self.role.id
+        privileged_role.managed = False
+        privileged_role.permissions = discord.Permissions(manage_guild=True)
+        fresh_guild = SimpleNamespace(
+            id=100, default_role=self.default,
+            roles=[self.default, privileged_role, self.high],
+            fetch_channels=AsyncMock(return_value=list(self.channels.values())),
+            fetch_member=AsyncMock(),
+        )
+        self.bot.fetch_guild.return_value = fresh_guild
+        with self.assertRaises(ValueError):
+            await self.change()
+        self.bot.fetch_guild.assert_awaited_once_with(100)
+        cached_guild.fetch_channels.assert_not_awaited()
         self.assert_no_mutation()
 
     async def test_private_primary_rejected(self):
