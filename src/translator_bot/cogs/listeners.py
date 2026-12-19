@@ -504,6 +504,11 @@ class ListenerCog(commands.Cog):
         first_visible_ms = (time.perf_counter() - pipeline_started) * 1000.0
         self.bot.engine.record_performance("room_first_visible", first_visible_ms)
 
+        if any(item.data is None for item in prepared_attachments):
+            self._spawn(self._promote_room_attachments(
+                message, destinations, prepared_attachments, version_key, version,
+            ))
+
         if translatable and fast_job is not None:
             self._spawn(
                 self._finish_room_message(
@@ -567,6 +572,72 @@ class ListenerCog(commands.Cog):
             old = self._room_translation_cache.get(key)
             if self._translation_tier(result) >= self._translation_tier(old):
                 self._room_translation_cache.set(key, result)
+
+    async def _promote_room_attachments(
+        self, message: discord.Message, destinations: list[TranslationRoomChannel],
+        prepared: tuple[PreparedAttachment, ...], key: tuple[int, int, int], version: int,
+    ) -> None:
+        """One bounded retry for temporary download failures, without reposting."""
+        missing = [item for item in prepared if item.data is None]
+        if not missing or message.stickers or not self._room_delivery_current(key, version):
+            return
+        expected = tuple(attachment_fallback(item.filename, item.url, spoiler=item.spoiler) for item in missing)
+        refreshed = await self._prepare_room_attachments(message)
+        by_url = {item.url: item for item in refreshed}
+        recovered = [by_url.get(item.url) for item in missing]
+        if any(item is None or item.data is None for item in recovered):
+            return
+
+        for member in destinations:
+            destination_id = member.channel_id
+            media_key = (key, version, destination_id)
+            lock = self._room_delivery_locks.setdefault((*key, destination_id), asyncio.Lock())
+            async with lock, self._room_group_lock(key):
+                if not self._room_delivery_current(key, version):
+                    return
+                if self._room_media_fallbacks.get(media_key) != expected:
+                    continue
+                if not await self._room_route_active(key, destination_id, member.room_id, member.language):
+                    continue
+                if await self.bot.store.has_room_deliveries(key, destination_id):
+                    continue
+                if destination_id in await self.bot.store.terminal_room_destinations(key):
+                    continue
+                links = await self.bot.store.get_bridge_message_links_for_destination(*key, destination_id)
+                if len(links) != 1:
+                    continue
+                files = []
+                try:
+                    channel = self.bot.get_channel(destination_id) or await self.bot.fetch_channel(destination_id)
+                    webhook = await self.bot.bridge_webhooks.ensure(channel)
+                    copy = await webhook.fetch_message(links[0].translated_message_id)
+                    suffix = "\n".join(expected)
+                    content = copy.content or ""
+                    if content == suffix:
+                        content = ""
+                    elif content.endswith("\n" + suffix):
+                        content = content[:-len(suffix)]
+                        if not content.endswith("\n\n"):
+                            content = content[:-1]
+                    else:
+                        continue
+                    files, _ = self._files_from_prepared(tuple(recovered))
+                    if len(copy.attachments) + len(files) > 10:
+                        continue
+                    if not await self._room_route_active(key, destination_id, member.room_id, member.language):
+                        continue
+                    if not self._room_delivery_current(key, version):
+                        return
+                    await webhook.edit_message(
+                        copy.id, content=content or None, attachments=[*copy.attachments, *files],
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    self._room_media_fallbacks.set(media_key, ())
+                except (discord.HTTPException, discord.Forbidden, discord.NotFound, OSError) as exc:
+                    log.debug("Could not upgrade room attachment for %s: %s", media_key, exc)
+                finally:
+                    for file in files:
+                        file.close()
 
     async def _finish_room_message(
         self,
@@ -664,61 +735,63 @@ class ListenerCog(commands.Cog):
                 if result.translated.strip() == previous.translated.strip():
                     continue
 
-            rendered = await self.bot.app_emojis.rewrite(result.translated)
-            reply_preview = await self._room_reply_preview(
-                message, destination_member.channel_id, destination_member.room_id, destination_member.language,
-            )
-
-            fallback_lines = []
-            if prepared_attachments:
-                actual = self._room_media_fallbacks.get(
-                    (version_key, version, destination_member.channel_id),
+            lock = self._room_delivery_locks.setdefault((*version_key, destination_member.channel_id), asyncio.Lock())
+            async with lock:
+                rendered = await self.bot.app_emojis.rewrite(result.translated)
+                reply_preview = await self._room_reply_preview(
+                    message, destination_member.channel_id, destination_member.room_id, destination_member.language,
                 )
-                if actual is None:
-                    continue  # Never risk removing an already delivered file URL.
-                fallback_lines = list(actual)
-            if message.stickers:
-                for sticker in message.stickers:
-                    url = getattr(sticker, "url", None)
-                    fallback_lines.append(str(url) if url else f"[Sticker: {sticker.name}]")
-            if fallback_lines:
-                suffix = "\n".join(fallback_lines)
-                rendered = f"{rendered}\n{suffix}".strip() if rendered else suffix
 
-            chunks = room_chunks(rendered, reply_preview, BRIDGE_CONTENT_LIMIT)
-            destination = self.bot.get_channel(destination_member.channel_id)
-            if destination is None:
-                try:
-                    destination = await self.bot.fetch_channel(destination_member.channel_id)
-                except discord.HTTPException:
-                    continue
-            try:
-                webhook = await self.bot.bridge_webhooks.ensure(destination)
-                username = (getattr(message.author, "display_name", None) or message.author.name or "Discord user")[:80]
-                avatar = getattr(getattr(message.author, "display_avatar", None), "url", None)
-                ids = await self._edit_existing_room_copy(
-                    version_key, destination_member.channel_id, webhook, chunks, None,
-                    username=username, avatar=avatar, version=version,
-                    room_id=destination_member.room_id, language=destination_member.language,
-                    send_flags={
-                        "silent": True,  # Refinement-created parts should not notify again.
-                        "suppress_embeds": bool(getattr(getattr(message, "flags", None), "suppress_embeds", False))
-                        or any(item.spoiler and attachment_fallback(item.filename, item.url, spoiler=True) in fallback_lines
-                               for item in prepared_attachments),
-                    },
-                )
-                if ids and self._room_delivery_current(version_key, version):
-                    await self._after_room_copy_delivery(
-                        message, destination_member.channel_id, ids, reply_preview,
-                        translated=False, version=version,
-                        room_id=destination_member.room_id, language=destination_member.language,
+                fallback_lines = []
+                if prepared_attachments:
+                    actual = self._room_media_fallbacks.get(
+                        (version_key, version, destination_member.channel_id),
                     )
-                    edited += 1
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
-                log.debug(
-                    "Could not apply %s update for message %s -> channel %s: %s",
-                    metric, message.id, destination_member.channel_id, exc,
-                )
+                    if actual is None:
+                        continue  # Never risk removing an already delivered file URL.
+                    fallback_lines = list(actual)
+                if message.stickers:
+                    for sticker in message.stickers:
+                        url = getattr(sticker, "url", None)
+                        fallback_lines.append(str(url) if url else f"[Sticker: {sticker.name}]")
+                if fallback_lines:
+                    suffix = "\n".join(fallback_lines)
+                    rendered = f"{rendered}\n{suffix}".strip() if rendered else suffix
+
+                chunks = room_chunks(rendered, reply_preview, BRIDGE_CONTENT_LIMIT)
+                destination = self.bot.get_channel(destination_member.channel_id)
+                if destination is None:
+                    try:
+                        destination = await self.bot.fetch_channel(destination_member.channel_id)
+                    except discord.HTTPException:
+                        continue
+                try:
+                    webhook = await self.bot.bridge_webhooks.ensure(destination)
+                    username = (getattr(message.author, "display_name", None) or message.author.name or "Discord user")[:80]
+                    avatar = getattr(getattr(message.author, "display_avatar", None), "url", None)
+                    ids = await self._edit_existing_room_copy(
+                        version_key, destination_member.channel_id, webhook, chunks, None,
+                        username=username, avatar=avatar, version=version,
+                        room_id=destination_member.room_id, language=destination_member.language,
+                        send_flags={
+                            "silent": True,  # Refinement-created parts should not notify again.
+                            "suppress_embeds": bool(getattr(getattr(message, "flags", None), "suppress_embeds", False))
+                            or any(item.spoiler and attachment_fallback(item.filename, item.url, spoiler=True) in fallback_lines
+                                   for item in prepared_attachments),
+                        },
+                    )
+                    if ids and self._room_delivery_current(version_key, version):
+                        await self._after_room_copy_delivery(
+                            message, destination_member.channel_id, ids, reply_preview,
+                            translated=False, version=version,
+                            room_id=destination_member.room_id, language=destination_member.language,
+                        )
+                        edited += 1
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+                    log.debug(
+                        "Could not apply %s update for message %s -> channel %s: %s",
+                        metric, message.id, destination_member.channel_id, exc,
+                    )
 
         if edited:
             elapsed_ms = (time.perf_counter() - pipeline_started) * 1000.0

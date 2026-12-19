@@ -47,7 +47,7 @@ def isolated_listener():
     selected = {
         "_send_pretranslated_room_copy", "_files_from_prepared", "_translation_tier",
         "_apply_room_translation_updates", "_refresh_room_reply_preview", "_room_reply_preview", "_translated_reply_url",
-        "_sync_room_reaction", "_reaction_targets", "_reaction_state",
+        "_sync_room_reaction", "_reaction_targets", "_reaction_state", "_promote_room_attachments",
         "_send_room_copy", "_room_group_lock", "_room_delivery_current",
         "_handle_room_delete", "_delete_room_group", "_delete_room_webhook_messages",
         "_delete_all_room_copies", "_delete_bulk_room_copies",
@@ -1380,3 +1380,54 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.cog._broadcast_room_message(self.message, room, members))
         self.assertEqual(self.cog._safe_send_pretranslated_room_copy.await_args.kwargs["prepared_attachments"], prepared)
         self.bot.engine.start_translate_many_fast.assert_not_called()
+
+    def _media_promotion_fixture(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        item = PreparedAttachment("image.png", False, "https://cdn.example/image.png", None)
+        recovered = PreparedAttachment(item.filename, item.spoiler, item.url, b"image")
+        self.cog._room_media_fallbacks.set((key, 1, 20), (item.url,))
+        retained = SimpleNamespace(id=42)
+        self.webhook.fetch_message.return_value = SimpleNamespace(
+            id=501, content="Current translation\n" + item.url, attachments=[retained],
+        )
+        self.cog._prepare_room_attachments = AsyncMock(return_value=(recovered,))
+        return key, item, retained
+
+    async def test_temporary_attachment_is_promoted_without_retranslation_or_repost(self):
+        key, item, retained = self._media_promotion_fixture()
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        args = self.webhook.edit_message.await_args
+        self.assertEqual(args.args, (501,))
+        self.assertEqual(args.kwargs["content"], "Current translation")
+        self.assertIs(args.kwargs["attachments"][0], retained)
+        self.assertEqual(args.kwargs["attachments"][1].filename, "image.png")
+        self.assertEqual(self.cog._room_media_fallbacks.get((key, 1, 20)), ())
+        self.webhook.send.assert_not_awaited()
+        self.store.replace_bridge_message_links.assert_not_awaited()
+
+    async def test_attachment_promotion_failure_keeps_existing_fallback_receipt(self):
+        key, item, _ = self._media_promotion_fixture()
+        self.webhook.edit_message.side_effect = RuntimeError("upload rejected")
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        self.assertEqual(self.cog._room_media_fallbacks.get((key, 1, 20)), (item.url,))
+        self.webhook.send.assert_not_awaited()
+
+    async def test_attachment_promotion_never_mutates_stale_generation(self):
+        key, item, _ = self._media_promotion_fixture()
+        self.cog._room_versions[key] = 2
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        self.cog._prepare_room_attachments.assert_not_awaited()
+        self.webhook.edit_message.assert_not_awaited()
+
+    async def test_attachment_promotion_skips_multipart_and_unmapped_suffix(self):
+        key, item, _ = self._media_promotion_fixture()
+        self.store.get_bridge_message_links_for_destination.return_value = [
+            SimpleNamespace(translated_message_id=501), SimpleNamespace(translated_message_id=502),
+        ]
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        self.webhook.fetch_message.assert_not_awaited()
+        self.store.get_bridge_message_links_for_destination.return_value = [SimpleNamespace(translated_message_id=501)]
+        self.webhook.fetch_message.return_value.content = "Different text"
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        self.webhook.edit_message.assert_not_awaited()
