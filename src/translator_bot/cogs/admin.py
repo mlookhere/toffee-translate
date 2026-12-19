@@ -112,13 +112,16 @@ async def _configure_room_link(
     except (discord.Forbidden, discord.HTTPException, RuntimeError) as exc:
         raise ValueError(f"I could not prepare the translation webhooks: {exc}") from exc
 
-    room = await bot.store.link_translation_channel(
-        guild.id,
-        source_channel_id,
-        destination_channel_id,
-        target_language,
-        requester_id,
-    )
+    async with _setup_locks.setdefault(guild.id, asyncio.Lock()):
+        if not bot.guild_access_allowed(guild.id):
+            raise ValueError("ToffeeTranslate is unavailable in this server.")
+        room = await bot.store.link_translation_channel(
+            guild.id,
+            source_channel_id,
+            destination_channel_id,
+            target_language,
+            requester_id,
+        )
     members = await bot.store.list_translation_room_channels(room.room_id)
     destination_member = next((member for member in members if member.channel_id == destination_channel_id), None)
     target = destination_member.language if destination_member else target_language
@@ -178,6 +181,7 @@ class MirrorDestinationView(discord.ui.View):
         if interaction.guild is None or interaction.guild.id != self.guild_id:
             await interaction.response.send_message("This setup is no longer attached to the original server.", ephemeral=True)
             return
+        await interaction.response.defer()
         try:
             result = await _configure_room_link(
                 self.bot,
@@ -188,9 +192,10 @@ class MirrorDestinationView(discord.ui.View):
                 requester_id=self.requester_id,
             )
         except ValueError as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.edit_original_response(content=str(exc), view=None)
+            self.stop()
             return
-        await interaction.response.edit_message(content=result, view=None)
+        await interaction.edit_original_response(content=result, view=None)
         self.stop()
 
 
@@ -806,6 +811,7 @@ class AdminCog(commands.Cog):
         if not target_code:
             await interaction.response.send_message("Choose a valid target language.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             result = await _configure_room_link(
                 self.bot,
@@ -816,36 +822,34 @@ class AdminCog(commands.Cog):
                 requester_id=interaction.user.id,
             )
         except ValueError as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.edit_original_response(content=str(exc))
             return
-        await interaction.response.send_message(result, ephemeral=True)
+        await interaction.edit_original_response(content=result)
 
     @mirror.command(name="remove", description="Remove one non-primary channel from its translation room")
     @app_commands.default_permissions(manage_guild=True)
     async def mirror_remove(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
         if not await self._require_manage_guild(interaction):
             return
-        result = await self.bot.store.remove_translation_room_channel(interaction.guild_id, channel.id)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            result = await self.bot.store.remove_translation_room_channel(interaction.guild_id, channel.id)
         if result == "primary":
-            await interaction.response.send_message(
-                "That is the primary channel. Use `/mirror delete-room` if you want to remove the whole room.",
-                ephemeral=True,
-            )
+            await interaction.edit_original_response(content="That is the primary channel. Use `/mirror delete-room` if you want to remove the whole room.")
         elif result == "missing":
-            await interaction.response.send_message("That channel is not part of a translation room.", ephemeral=True)
+            await interaction.edit_original_response(content="That channel is not part of a translation room.")
         else:
-            await interaction.response.send_message(f"Removed {channel.mention} from its translation room.", ephemeral=True)
+            await interaction.edit_original_response(content=f"Removed {channel.mention} from its translation room.")
 
     @mirror.command(name="delete-room", description="Delete the translation room containing this channel")
     @app_commands.default_permissions(manage_guild=True)
     async def mirror_delete_room(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
         if not await self._require_manage_guild(interaction):
             return
-        deleted = await self.bot.store.delete_translation_room_for_channel(interaction.guild_id, channel.id)
-        await interaction.response.send_message(
-            "Translation room deleted." if deleted else "That channel is not part of a translation room.",
-            ephemeral=True,
-        )
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            deleted = await self.bot.store.delete_translation_room_for_channel(interaction.guild_id, channel.id)
+        await interaction.edit_original_response(content="Translation room deleted." if deleted else "That channel is not part of a translation room.")
 
     @mirror.command(name="language", description="Change the language of any linked channel")
     @app_commands.default_permissions(manage_guild=True)
@@ -853,18 +857,17 @@ class AdminCog(commands.Cog):
     async def mirror_language(self, interaction: discord.Interaction, channel: discord.TextChannel, target: str) -> None:
         if not await self._require_manage_guild(interaction):
             return
-        room = await self.bot.store.get_translation_room_for_channel(interaction.guild_id, channel.id)
-        if room is None:
-            await interaction.response.send_message("That channel is not part of a translation room.", ephemeral=True)
-            return
         target_code = supported_language(target)
         if not target_code:
             await interaction.response.send_message("Choose a valid target language.", ephemeral=True)
             return
-        await self.bot.store.set_translation_room_channel_language(interaction.guild_id, channel.id, target_code)
-        await interaction.response.send_message(
-            f"{channel.mention} now receives room messages in **{language_name(target_code)}**.", ephemeral=True
-        )
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            changed = await self.bot.store.set_translation_room_channel_language(interaction.guild_id, channel.id, target_code)
+        await interaction.edit_original_response(content=(
+            f"{channel.mention} now receives room messages in **{language_name(target_code)}**."
+            if changed else "That channel is not part of a translation room."
+        ))
 
     @mirror.command(name="list", description="List bidirectional translation rooms")
     @app_commands.default_permissions(manage_guild=True)
@@ -982,11 +985,10 @@ class AdminCog(commands.Cog):
             default_target=code,
             reaction_enabled=reaction_translation,
         )
-        await self.bot.store.save_guild(value)
-        await interaction.response.send_message(
-            f"Server translation is **{'enabled' if enabled else 'disabled'}**. Default target: **{language_name(code)}**. Flag-reaction translation: **{'on' if reaction_translation else 'off'}**.",
-            ephemeral=True,
-        )
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            await self.bot.store.save_guild(value)
+        await interaction.edit_original_response(content=f"Server translation is **{'enabled' if enabled else 'disabled'}**. Default target: **{language_name(code)}**. Flag-reaction translation: **{'on' if reaction_translation else 'off'}**.")
 
     @guildconfig.command(name="show", description="Show this server's translation defaults")
     @app_commands.default_permissions(manage_guild=True)

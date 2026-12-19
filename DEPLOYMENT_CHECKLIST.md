@@ -85,3 +85,14 @@
 - [ ] `scripts\register-startup-task.ps1` run as Administrator if desired.
 - [ ] Scheduled task runs under Network Service and logs are writable.
 - [ ] Restart behavior tested.
+
+## Guided setup and optional language access (M4)
+
+- [ ] Existing rooms and personal language preferences survive an upgrade without running setup.
+- [ ] With only core bot grants, link existing English, Korean, Chinese and Spanish channels using /setup; preview, cancel and confirm; verify no existing overwrites changed.
+- [ ] With optional Manage Channels, create one language channel; repeat setup and confirm no duplicate channel.
+- [ ] With optional Manage Roles, authorize a dedicated zero-permission language role using self_service:true; ordinary members can show/hide only their own authorized channel from the public primary.
+- [ ] Verify private primary, age restriction, privileged role, unrelated role overwrite, missing hierarchy and screening rejection.
+- [ ] Revoke role access, unlink or change destination language; stale selections must fail without changing any role. Existing memberships remain unchanged by revocation.
+- [ ] Concurrent member access and administrative room mutations serialize within one bot process.
+- [ ] Verify native Discord command registration, autocomplete, permission failures and private responses in a test guild.

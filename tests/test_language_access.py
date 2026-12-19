@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock
@@ -5,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 
 from translator_bot.cogs.translation import TranslationCog
+from translator_bot.cogs.admin import AdminCog
 from translator_bot.room_access import access_choice, language_access_options, set_language_access
 
 
@@ -150,3 +152,50 @@ class LanguageAccessTests(unittest.IsolatedAsyncioTestCase):
         await command.callback(cog, self.interaction, self.choice, True)
         self.interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         self.assertIn("enabled", self.interaction.edit_original_response.await_args.kwargs["content"])
+
+    async def test_admin_room_mutations_wait_for_inflight_member_role_change(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def add_role(*args, **kwargs):
+            started.set()
+            await release.wait()
+
+        self.user.add_roles.side_effect = add_role
+        self.user.guild_permissions = discord.Permissions(manage_guild=True)
+        self.bot.store.remove_translation_room_channel = AsyncMock(return_value="removed")
+        self.bot.store.delete_translation_room_for_channel = AsyncMock(return_value=True)
+        self.bot.store.set_translation_room_channel_language = AsyncMock(return_value=True)
+        self.bot.store.save_guild = AsyncMock()
+        self.bot.store.revoke_room_language_role = AsyncMock(return_value=True)
+        cog = AdminCog(self.bot)
+        channel = self.channels[2]
+        role_task = asyncio.create_task(self.change())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        admin_tasks = [
+            asyncio.create_task(command.callback(cog, self.interaction, *args))
+            for command, args in (
+                (AdminCog.mirror_remove, (channel,)),
+                (AdminCog.mirror_delete_room, (channel,)),
+                (AdminCog.mirror_language, (channel, "es")),
+                (AdminCog.guildconfig_set, ("en", False)),
+                (AdminCog.disable_role_access, (channel,)),
+            )
+        ]
+        try:
+            await asyncio.sleep(0)
+            for method in (self.bot.store.remove_translation_room_channel,
+                           self.bot.store.delete_translation_room_for_channel,
+                           self.bot.store.set_translation_room_channel_language,
+                           self.bot.store.save_guild,
+                           self.bot.store.revoke_room_language_role):
+                method.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.gather(role_task, *admin_tasks)
+        for method in (self.bot.store.remove_translation_room_channel,
+                       self.bot.store.delete_translation_room_for_channel,
+                       self.bot.store.set_translation_room_channel_language,
+                       self.bot.store.save_guild,
+                       self.bot.store.revoke_room_language_role):
+            method.assert_awaited_once()
