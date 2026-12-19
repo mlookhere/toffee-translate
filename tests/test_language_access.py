@@ -234,6 +234,7 @@ class LanguageAccessTests(unittest.IsolatedAsyncioTestCase):
         self.user.add_roles.side_effect = add_role
         self.user.guild_permissions = discord.Permissions(manage_guild=True)
         self.bot.guild_controls = {}
+        self.bot.guild_control_revisions = {}
         self.bot.guild_access_allowed = lambda guild_id: guild_id not in self.bot.guild_controls
         self.bot.store.local = SimpleNamespace(set_developer_control_sync=Mock())
         self.bot.store.remove_translation_room_channel = AsyncMock(return_value="removed")

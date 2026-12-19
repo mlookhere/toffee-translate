@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -70,7 +71,7 @@ class DeveloperConfirmationTests(unittest.IsolatedAsyncioTestCase):
         self.guild = SimpleNamespace(id=123, leave=AsyncMock())
         self.local = SimpleNamespace(set_developer_control_sync=Mock(), record_developer_action_sync=Mock())
         self.bot = SimpleNamespace(
-            guild_controls={}, get_guild=lambda _: self.guild,
+            guild_controls={}, guild_control_revisions={}, get_guild=lambda _: self.guild,
             developer_authorized=AsyncMock(return_value=True),
             store=SimpleNamespace(local=self.local),
         )
@@ -110,6 +111,49 @@ class DeveloperConfirmationTests(unittest.IsolatedAsyncioTestCase):
         await view.confirm.callback(self.interaction)
         self.local.set_developer_control_sync.assert_not_called()
         self.guild.leave.assert_not_awaited()
+
+    async def test_confirmation_rejects_status_changed_away_and_back(self):
+        view = ActionConfirm(self.panel, "ban", 123)
+        await update_control(self.bot, 123, "paused", 999)
+        await update_control(self.bot, 123, "active", 999)
+        self.local.set_developer_control_sync.reset_mock()
+        await view.confirm.callback(self.interaction)
+        self.local.set_developer_control_sync.assert_not_called()
+        self.guild.leave.assert_not_awaited()
+
+    async def test_cancelled_write_keeps_lock_until_cache_is_published(self):
+        started, release = threading.Event(), threading.Event()
+        def write(*args):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release writer")
+        self.local.set_developer_control_sync.side_effect = write
+        task = asyncio.create_task(update_control(self.bot, 123, "banned", 999))
+        queued = None
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            queued = asyncio.create_task(update_control(self.bot, 123, "active", 999, expected_status="banned"))
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            self.assertFalse(queued.done())
+            self.local.set_developer_control_sync.assert_called_once()
+        finally:
+            release.set()
+            results = await asyncio.gather(task, *([queued] if queued is not None else []), return_exceptions=True)
+        self.assertIsInstance(results[0], asyncio.CancelledError)
+        self.assertTrue(results[1])
+        self.assertEqual(self.bot.guild_controls, {})
+        self.assertEqual(self.bot.guild_control_revisions[123], 2)
+
+    async def test_failed_persistence_does_not_publish_or_advance_revision(self):
+        self.local.set_developer_control_sync.side_effect = sqlite3.OperationalError("disk full")
+        with self.assertRaises(sqlite3.OperationalError):
+            await update_control(self.bot, 123, "banned", 999)
+        self.assertEqual(self.bot.guild_controls, {})
+        self.assertEqual(self.bot.guild_control_revisions, {})
 
     async def test_unban_waits_for_ban_leave_to_finish(self):
         started, release = asyncio.Event(), asyncio.Event()
@@ -166,7 +210,7 @@ class DeveloperPanelTests(unittest.IsolatedAsyncioTestCase):
         self.guilds = {i: SimpleNamespace(id=i, name=f"Server {i}", member_count=5, owner_id=1)
                        for i in (123, 456)}
         self.local = SimpleNamespace(set_developer_control_sync=Mock(), list_developer_audit_sync=Mock(return_value=[]))
-        self.bot = SimpleNamespace(guilds=list(self.guilds.values()), guild_controls={},
+        self.bot = SimpleNamespace(guilds=list(self.guilds.values()), guild_controls={}, guild_control_revisions={},
             get_guild=self.guilds.get, developer_authorized=AsyncMock(return_value=True),
             store=SimpleNamespace(local=self.local, list_translation_rooms=AsyncMock(return_value=[]),
                 get_usage=AsyncMock(return_value=dict(translations=0, characters=0, errors=0))))
@@ -191,6 +235,23 @@ class DeveloperPanelTests(unittest.IsolatedAsyncioTestCase):
         await old.callback(self.interaction)
         self.local.set_developer_control_sync.assert_not_called()
 
+    async def test_button_rejects_status_changed_away_and_back(self):
+        old = self.button("Pause / Resume")
+        await update_control(self.bot, 123, "paused", 999)
+        await update_control(self.bot, 123, "active", 999)
+        self.local.set_developer_control_sync.reset_mock()
+        await old.callback(self.interaction)
+        self.local.set_developer_control_sync.assert_not_called()
+
+    async def test_queued_action_checks_revision_after_defer(self):
+        async def defer():
+            await update_control(self.bot, 123, "paused", 999)
+            await update_control(self.bot, 123, "active", 999)
+        self.interaction.response.defer.side_effect = defer
+        await self.button("Pause / Resume").callback(self.interaction)
+        self.assertEqual(self.bot.guild_controls, {})
+        self.assertEqual(self.local.set_developer_control_sync.call_count, 2)
+
     async def test_concurrent_button_is_rejected_while_panel_busy(self):
         self.panel.busy = True
         await self.button("Ban / Unban").callback(self.interaction)
@@ -203,9 +264,13 @@ class DeveloperPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Developer access required", self.interaction.edit_original_response.await_args.kwargs["content"])
 
     async def test_confirmation_retires_previous_panel(self):
+        old = self.button("Pause / Resume")
         await self.button("Ban / Unban").callback(self.interaction)
-        self.assertTrue(self.panel.is_finished())
+        self.assertTrue(self.panel.retired)
         self.assertIsInstance(self.interaction.response.edit_message.await_args.kwargs["view"], ActionConfirm)
+        await old.callback(self.interaction)
+        self.local.set_developer_control_sync.assert_not_called()
+        self.assertIn("panel changed", self.interaction.response.send_message.await_args.args[0])
 
     async def test_invalid_signed_sqlite_id_rejected(self):
         cog = DeveloperCog(self.bot)

@@ -20,24 +20,47 @@ def known_guilds(bot) -> list[int]:
     return sorted({guild.id for guild in bot.guilds} | set(bot.guild_controls))
 
 
+def _control_revision(bot, guild_id: int) -> int:
+    return bot.guild_control_revisions.get(guild_id, 0)
+
+
+def _advance_control_revision(bot, guild_id: int) -> None:
+    bot.guild_control_revisions[guild_id] = _control_revision(bot, guild_id) + 1
+
+
 async def _write_control(bot, guild_id: int, status: str, actor_id: int, reason: str = "") -> None:
-    """Persist the status before publishing it to the running bot; caller holds the guild lock."""
-    await asyncio.to_thread(
+    """Keep the guild lock until the SQLite write and runtime publication finish."""
+    write = asyncio.create_task(asyncio.to_thread(
         bot.store.local.set_developer_control_sync, guild_id, status, actor_id, reason
-    )
+    ))
+    cancelled = False
+    # Cancelling a to_thread await cannot stop an already-running SQLite write.
+    # Do not release the guild lock or leave the runtime cache out of sync.
+    while not write.done():
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            cancelled = True
+    write.result()
     if status == "active":
         bot.guild_controls.pop(guild_id, None)
     else:
         bot.guild_controls[guild_id] = status
+    _advance_control_revision(bot, guild_id)
     log.info("Developer action %s on guild %s by %s", status, guild_id, actor_id)
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 async def update_control(bot, guild_id: int, status: str, actor_id: int, reason: str = "",
-                         *, expected_status: str | None = None, authorize=None) -> bool:
+                         *, expected_status: str | None = None, expected_revision: int | None = None,
+                         authorize=None) -> bool:
     async with guild_setup_lock(guild_id):
         if authorize is not None and not await authorize():
             return False
         if expected_status is not None and bot.guild_controls.get(guild_id, "active") != expected_status:
+            return False
+        if expected_revision is not None and _control_revision(bot, guild_id) != expected_revision:
             return False
         await _write_control(bot, guild_id, status, actor_id, reason)
         return True
@@ -76,6 +99,7 @@ class ActionConfirm(discord.ui.View):
         self.action = action
         self.guild_id = guild_id
         self.expected_status = panel.bot.guild_controls.get(guild_id, "active")
+        self.expected_revision = _control_revision(panel.bot, guild_id)
         self.finished = False
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -96,7 +120,8 @@ class ActionConfirm(discord.ui.View):
             async with guild_setup_lock(self.guild_id):
                 if interaction.user.id != self.panel.owner_id or not await bot.developer_authorized(interaction.user):
                     result = "Developer access required."
-                elif bot.guild_controls.get(self.guild_id, "active") != self.expected_status:
+                elif (bot.guild_controls.get(self.guild_id, "active") != self.expected_status
+                      or _control_revision(bot, self.guild_id) != self.expected_revision):
                     result = "Server status changed. Reopen /developer to review."
                 else:
                     guild = bot.get_guild(self.guild_id)
@@ -110,6 +135,7 @@ class ActionConfirm(discord.ui.View):
                             bot.store.local.record_developer_action_sync,
                             self.guild_id, interaction.user.id, "leave",
                         )
+                        _advance_control_revision(bot, self.guild_id)
                         result = f"Left server `{self.guild_id}`. Settings retained."
                     if guild is not None:
                         removed = await _leave_server(guild)
@@ -177,6 +203,7 @@ class DeveloperPanel(discord.ui.View):
         self.page = 0
         self.revision = 0
         self.busy = False
+        self.retired = False
         self._render_controls()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -185,20 +212,27 @@ class DeveloperPanel(discord.ui.View):
             return False
         return True
 
+    def retire(self) -> None:
+        # Explicit invalidation also covers callbacks already dispatched by Discord.
+        self.retired = True
+        self.stop()
+
     def bind_control(self, handler, *, check_status=False):
         revision, selected = self.revision, self.selected
         status = self.bot.guild_controls.get(selected, "active")
+        control_revision = _control_revision(self.bot, selected)
 
         async def dispatch(interaction):
             # An old component must never operate on a newly selected server.
-            if self.busy or self.revision != revision or self.selected != selected or self.is_finished():
+            if self.retired or self.busy or self.revision != revision or self.selected != selected or self.is_finished():
                 await interaction.response.send_message("This panel changed. Use its current controls.", ephemeral=True)
                 return
             self.busy = True
             try:
                 if not await self.interaction_check(interaction):
                     return
-                if check_status and self.bot.guild_controls.get(selected, "active") != status:
+                if check_status and (self.bot.guild_controls.get(selected, "active") != status
+                                     or _control_revision(self.bot, selected) != control_revision):
                     await interaction.response.send_message("Server status changed. Refresh the panel.", ephemeral=True)
                     return
                 await handler(interaction)
@@ -270,7 +304,7 @@ class DeveloperPanel(discord.ui.View):
         self._render_controls()
         embed = await self.details()
         if not await self.bot.developer_authorized(interaction.user):
-            self.stop()
+            self.retire()
             await interaction.edit_original_response(content="Developer access required.", embed=None, view=None)
             return
         await interaction.edit_original_response(embed=embed, view=self)
@@ -298,9 +332,10 @@ class DeveloperPanel(discord.ui.View):
             await interaction.response.send_message("Unban this server before changing its service status.", ephemeral=True)
             return
         guild_id = self.selected
+        revision = _control_revision(self.bot, guild_id)
         await interaction.response.defer()
         changed = await update_control(self.bot, guild_id, "active" if state == "paused" else "paused",
-                                       interaction.user.id, expected_status=state,
+                                       interaction.user.id, expected_status=state, expected_revision=revision,
                                        authorize=lambda: self.bot.developer_authorized(interaction.user))
         await self.show(interaction, deferred=True)
         if not changed:
@@ -311,8 +346,10 @@ class DeveloperPanel(discord.ui.View):
             return
         if self.bot.guild_controls.get(self.selected) == "banned":
             guild_id = self.selected
+            revision = _control_revision(self.bot, guild_id)
             await interaction.response.defer()
             changed = await update_control(self.bot, guild_id, "active", interaction.user.id, expected_status="banned",
+                                           expected_revision=revision,
                                            authorize=lambda: self.bot.developer_authorized(interaction.user))
             await self.show(interaction, deferred=True)
             if not changed:
@@ -322,7 +359,7 @@ class DeveloperPanel(discord.ui.View):
             content=f"**Ban server `{self.selected}`?** The bot will leave and block any future invitations until unbanned.",
             embed=None, view=ActionConfirm(self, "ban", self.selected),
         )
-        self.stop()
+        self.retire()
 
     async def leave_guild(self, interaction: discord.Interaction) -> None:
         if self.selected is None or self.bot.get_guild(self.selected) is None:
@@ -331,7 +368,7 @@ class DeveloperPanel(discord.ui.View):
             content=f"**Leave server `{self.selected}`?** The server may invite the bot again. Its settings are retained.",
             embed=None, view=ActionConfirm(self, "leave", self.selected),
         )
-        self.stop()
+        self.retire()
 
     async def audit(self, interaction: discord.Interaction) -> None:
         if self.selected is None:
@@ -404,7 +441,7 @@ class DeveloperCog(commands.Cog):
         panel = DeveloperPanel(self.bot, interaction.user.id, selected)
         embed = await panel.details()
         if not await self.bot.developer_authorized(interaction.user):
-            panel.stop()
+            panel.retire()
             await interaction.edit_original_response(content="Developer access required.")
             return
         await interaction.edit_original_response(embed=embed, view=panel)

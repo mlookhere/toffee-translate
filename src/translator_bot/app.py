@@ -50,6 +50,8 @@ class TranslatorBot(commands.Bot):
         )
         self.settings = settings
         self.guild_controls: dict[int, str] = {}
+        # Interaction views never survive a process restart; revisions are runtime-only.
+        self.guild_control_revisions: dict[int, int] = {}
         self.store = StateStore(
             LocalStore(settings.local_db_path),
             default_user=settings.default_user_language,
