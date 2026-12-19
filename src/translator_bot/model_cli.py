@@ -177,7 +177,7 @@ async def run(args: argparse.Namespace) -> int:
             for target in targets:
                 print(f"{target:>3}: {results.get(target, '[missing]')}")
             print("Tip: this is the first-visible pass. Qwen semantic refinement runs later only for difficult chat.")
-            return 0
+            return int(any(not results.get(target, "").strip() for target in targets))
         except Exception as exc:
             print(f"ERROR: {exc}")
             return 1
@@ -316,6 +316,7 @@ async def run(args: argparse.Namespace) -> int:
 
     if args.command == "performance-test":
         failures = 0
+        cold_missing = 0
         # Each fan-out starts with a fresh engine; cold means not pre-warmed,
         # not an OS cache flush. Synthetic unique text avoids warm result-cache hits.
         try:
@@ -326,6 +327,7 @@ async def run(args: argparse.Namespace) -> int:
                     settings.first_visible_soft_deadline_seconds,
                     context=("The team barely won.",),
                 )
+                cold_missing += len(cold.missing_targets)
                 print(f"\n{count} targets | cold (one sample): {cold}")
                 if settings.enable_fastmt:
                     try:
@@ -358,7 +360,9 @@ async def run(args: argparse.Namespace) -> int:
                 await engine.close()
                 if count != 8:
                     engine = _engine(settings)
-            print("\nProvider-level results only; no Discord webhook or network delivery latency.")
+            print(f"\nCold missing targets: {cold_missing}/12 (unprepared-engine diagnostic; not a warmed success gate).")
+            print("Warm incomplete trials:", failures)
+            print("Provider-level results only; no Discord webhook or network delivery latency.")
             return int(bool(failures))
         except Exception as exc:
             print(f"ERROR: {type(exc).__name__}")

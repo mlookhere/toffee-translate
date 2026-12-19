@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import os
 import re
 import time
@@ -110,7 +111,7 @@ class RollingPerformance:
             n = len(ordered)
             mid = n // 2
             median = ordered[mid] if n % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
-            p95 = ordered[min(n - 1, max(0, int((n - 1) * 0.95)))]
+            p95 = ordered[math.ceil(n * 0.95) - 1]
             result[metric] = {
                 "count": n,
                 "median_ms": round(median, 1),
@@ -1027,6 +1028,7 @@ class ArgosEngine:
                 )
                 if not done:
                     break
+                retry_deepl: set[str] = set()
                 for task in done:
                     try:
                         value = task.result()
@@ -1039,6 +1041,8 @@ class ArgosEngine:
                     if len(value) == 3:
                         engine_name, target_code, translated = value
                         mapping = {target_code: translated} if translated else {}
+                        if mode == "auto" and engine_name == "Google NMT":
+                            retry_deepl.add(target_code)
                     else:
                         engine_name, mapping = value
                     for target_code, translated in mapping.items():
@@ -1057,6 +1061,14 @@ class ArgosEngine:
                         job.results[target_code] = result
                         self._fast_cache.set(cache_key(target_code), result)
                         unresolved.discard(target_code)
+                if (deepl_ok and not self.cloud.deepl.breaker.open
+                        and time.monotonic() < deadline):
+                    for target_code in retry_deepl & unresolved:
+                        fallback = asyncio.create_task(
+                            cloud_one("DeepL latency optimized", self.cloud.deepl, target_code)
+                        )
+                        tasks.add(fallback)
+                        pending.add(fallback)
 
             # Compatibility sentinel only. Room delivery rejects it and retries
             # unresolved destinations; it must never be published as translated text.

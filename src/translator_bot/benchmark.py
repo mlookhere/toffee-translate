@@ -96,6 +96,10 @@ async def measure_trial(engine, text, targets, soft_deadline, *, source="en", co
                 quality_results = quality.result() or {}
                 quality_targets = valid_targets(quality_results, targets)
                 quality_ms = elapsed
+            if soft_targets is None and elapsed > soft_deadline * 1000:
+                # A polling interval can straddle the deadline. Do not credit
+                # results first observed after it as on-time.
+                soft_targets = len(observed)
             observed.update(valid_targets(fast.snapshot(), targets))
             observed.update(quality_targets)
             if observed and first_ms is None:
@@ -108,7 +112,10 @@ async def measure_trial(engine, text, targets, soft_deadline, *, source="en", co
                 break
             pending = {task for task in tasks if not task.done()}
             # Provider snapshots can change before the final task completes.
-            await asyncio.wait(pending, timeout=0.01, return_when=asyncio.FIRST_COMPLETED)
+            poll = 0.01
+            if soft_targets is None:
+                poll = min(poll, max(0.0, soft_deadline - elapsed / 1000))
+            await asyncio.wait(pending, timeout=poll, return_when=asyncio.FIRST_COMPLETED)
         fast_results = fast.snapshot()
         return Trial(first_ms, all_ms, fast_ms, quality_ms, len(quality_targets),
                      tuple(target for target in targets if target not in observed),

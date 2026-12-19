@@ -70,3 +70,18 @@ class BenchmarkTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(trial.all_ms)
         self.assertIsNone(trial.quality_ms)
         self.assertEqual(trial.soft_targets, 1)
+
+    async def test_result_first_seen_after_deadline_is_not_credited(self):
+        data = {}
+        async def fast():
+            await asyncio.sleep(.03)
+            data["ko"] = result("ko")
+            return data
+        engine = SimpleNamespace(
+            start_translate_many_fast=lambda *args: SimpleNamespace(
+                final_task=asyncio.create_task(fast()), snapshot=lambda: dict(data)),
+            should_refine_room_message=lambda *args, **kwargs: False,
+        )
+        trial = await measure_trial(engine, "synthetic", ("ko",), .005)
+        self.assertEqual(trial.soft_targets, 0)
+        self.assertEqual(trial.missing_targets, ())

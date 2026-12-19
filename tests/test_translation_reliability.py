@@ -131,6 +131,27 @@ class RoutingReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<@123>", results["ko"].translated)
         self.assertIn("Gemini", results["es"].engine)
 
+    async def test_auto_retries_only_rejected_google_targets_with_deepl(self):
+        self.engine.fast_cloud_provider = "auto"
+        token = next(iter(protect_discord_tokens("hello <@123>").replacements))
+        async def google(text, source, target):
+            if target == "ko":
+                return "missing token"
+            return f"hola {token}"
+        self.engine.cloud.google.translate_one.side_effect = google
+        self.engine.cloud.deepl.translate_one.return_value = f"안녕 {token}"
+        results = await self.engine._run_fast_translation_job(self.Job(("ko", "es")), "hello <@123>", "en")
+        self.engine.cloud.deepl.translate_one.assert_awaited_once_with(
+            f"hello {token}", "en", "ko")
+        self.assertIn("DeepL", results["ko"].engine)
+        self.assertEqual(results["es"].engine, "Google NMT")
+
+    async def test_explicit_google_mode_never_switches_to_deepl(self):
+        self.engine.cloud.google.translate_one.return_value = None
+        results = await self.engine._run_fast_translation_job(self.Job(("ko",)), "hello", "en")
+        self.engine.cloud.deepl.translate_one.assert_not_awaited()
+        self.assertIn("safety mirror", results["ko"].engine)
+
     async def test_cancelled_fast_job_cancels_provider(self):
         entered, cancelled = asyncio.Event(), asyncio.Event()
         async def translate(*args):
@@ -192,3 +213,17 @@ class NativePartialBatchTests(unittest.TestCase):
         ])
         self.assertEqual(self.mt._translate_many_sync("hello", "en", [("ko", "missing"), ("es", "es")]),
                          {"es": "hola"})
+
+
+class RollingPerformanceTests(unittest.TestCase):
+    def test_nearest_rank_p95_matches_benchmark(self):
+        import math
+        from collections import defaultdict, deque
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "src/translator_bot/translator.py").read_text(encoding="utf-8"))
+        node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RollingPerformance")
+        scope = dict(math=math, defaultdict=defaultdict, deque=deque)
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "<metrics>", "exec"), scope)
+        metrics = scope["RollingPerformance"]()
+        for value in (1, 2, 3, 100):
+            metrics.record("test", value)
+        self.assertEqual(metrics.snapshot()["test"], {"count": 4, "median_ms": 2.5, "p95_ms": 100.0})
