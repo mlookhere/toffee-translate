@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import discord
 from discord import app_commands
 
 from .languages import autocomplete_languages, language_name, normalize_language
 from .text_utils import chunk_text, sanitize_for_embed
-from .translator import TranslationResult
+if TYPE_CHECKING:
+    from .translator import TranslationResult
 
 
 async def language_autocomplete(

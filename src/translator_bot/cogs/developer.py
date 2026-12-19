@@ -7,6 +7,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from ..room_access import guild_setup_lock
+
 log = logging.getLogger(__name__)
 PAGE_SIZE = 10
 
@@ -15,15 +17,21 @@ def known_guilds(bot) -> list[int]:
     return sorted({guild.id for guild in bot.guilds} | set(bot.guild_controls))
 
 
-async def update_control(bot, guild_id: int, status: str, actor_id: int, reason: str = "") -> None:
-    await asyncio.to_thread(
-        bot.store.local.set_developer_control_sync, guild_id, status, actor_id, reason
-    )
-    if status == "active":
-        bot.guild_controls.pop(guild_id, None)
-    else:
-        bot.guild_controls[guild_id] = status
+async def update_control(bot, guild_id: int, status: str, actor_id: int, reason: str = "",
+                         *, expected_status: str | None = None) -> bool:
+    # Serialize service restrictions with guided setup and member role mutations.
+    async with guild_setup_lock(guild_id):
+        if expected_status is not None and bot.guild_controls.get(guild_id, "active") != expected_status:
+            return False
+        await asyncio.to_thread(
+            bot.store.local.set_developer_control_sync, guild_id, status, actor_id, reason
+        )
+        if status == "active":
+            bot.guild_controls.pop(guild_id, None)
+        else:
+            bot.guild_controls[guild_id] = status
     log.info("Developer action %s on guild %s by %s", status, guild_id, actor_id)
+    return True
 
 
 class ActionConfirm(discord.ui.View):
@@ -43,6 +51,7 @@ class ActionConfirm(discord.ui.View):
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         bot = self.panel.bot
         guild = bot.get_guild(self.guild_id)
+        await interaction.response.defer()
         if self.action == "ban":
             await update_control(bot, self.guild_id, "banned", interaction.user.id)
         else:
@@ -50,7 +59,7 @@ class ActionConfirm(discord.ui.View):
                 bot.store.local.record_developer_action_sync,
                 self.guild_id, interaction.user.id, "leave",
             )
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             content=f"{self.action.title()} confirmed for server `{self.guild_id}`.",
             embed=None, view=None,
         )
@@ -158,9 +167,10 @@ class DeveloperPanel(discord.ui.View):
         embed.set_footer(text="Only the developer account can operate these controls. Changes persist in local SQLite.")
         return embed
 
-    async def show(self, interaction: discord.Interaction) -> None:
+    async def show(self, interaction: discord.Interaction, *, deferred=False) -> None:
         self._render_controls()
-        await interaction.response.edit_message(embed=await self.details(), view=self)
+        edit = interaction.edit_original_response if deferred else interaction.response.edit_message
+        await edit(embed=await self.details(), view=self)
 
     async def prev_page(self, interaction: discord.Interaction) -> None:
         self.page = max(0, self.page - 1)
@@ -184,15 +194,24 @@ class DeveloperPanel(discord.ui.View):
         if state == "banned":
             await interaction.response.send_message("Unban this server before changing its service status.", ephemeral=True)
             return
-        await update_control(self.bot, self.selected, "active" if state == "paused" else "paused", interaction.user.id)
-        await self.show(interaction)
+        guild_id = self.selected
+        await interaction.response.defer()
+        changed = await update_control(self.bot, guild_id, "active" if state == "paused" else "paused",
+                                       interaction.user.id, expected_status=state)
+        await self.show(interaction, deferred=True)
+        if not changed:
+            await interaction.followup.send("Server status changed. Review the refreshed panel.", ephemeral=True)
 
     async def toggle_ban(self, interaction: discord.Interaction) -> None:
         if self.selected is None:
             return
         if self.bot.guild_controls.get(self.selected) == "banned":
-            await update_control(self.bot, self.selected, "active", interaction.user.id)
-            await self.show(interaction)
+            guild_id = self.selected
+            await interaction.response.defer()
+            changed = await update_control(self.bot, guild_id, "active", interaction.user.id, expected_status="banned")
+            await self.show(interaction, deferred=True)
+            if not changed:
+                await interaction.followup.send("Server status changed. Review the refreshed panel.", ephemeral=True)
             return
         await interaction.response.edit_message(
             content=f"**Ban server `{self.selected}`?** The bot will leave and block any future invitations until unbanned.",

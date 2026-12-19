@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..db import UserSettings
+from ..room_access import access_choice, language_access_options, set_language_access
 from ..discord_utils import (
     language_autocomplete,
     source_language_autocomplete,
@@ -15,7 +16,7 @@ from ..discord_utils import (
 )
 from ..languages import language_name, normalize_language, resolve_user_target
 from ..room_presentation import profile_link, room_author_name, room_message_text
-from ..translator import TranslationError
+from ..errors import TranslationError
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +155,37 @@ class TranslationCog(commands.Cog):
                 "Use `/language reset` to follow your Discord client language again."
             )
         await interaction.response.send_message(message, ephemeral=True)
+
+    @language.command(name="access", description="Show or hide an opted-in language channel for yourself")
+    @app_commands.guild_only()
+    @app_commands.describe(channel="Select a language channel in this room", enabled="Show (true) or hide (false) the channel")
+    @app_commands.checks.cooldown(2, 10, key=lambda i: (i.guild_id, i.user.id))
+    async def language_access(self, interaction: discord.Interaction, channel: str, enabled: bool) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            channel_id, code = await set_language_access(self.bot, interaction, channel, enabled)
+        except ValueError as exc:
+            await interaction.edit_original_response(content=str(exc))
+            return
+        except discord.HTTPException:
+            await interaction.edit_original_response(content="Discord could not update your language access. Try again.")
+            return
+        message = (f"Language access enabled: <#{channel_id}> ({language_name(code)})." if enabled
+                   else f"Language access removed for {language_name(code)}. Other roles were not changed.")
+        await interaction.edit_original_response(content=message)
+
+    @language_access.autocomplete("channel")
+    async def language_access_autocomplete(self, interaction: discord.Interaction, current: str):
+        query = current.casefold().strip()
+        options = []
+        for channel_id, code, role_id in await language_access_options(self.bot, interaction):
+            name = language_name(code)
+            if query and query not in name.casefold() and query not in code.casefold():
+                continue
+            options.append(app_commands.Choice(
+                name=f"{name} · {channel_id}"[:100], value=access_choice(channel_id, code, role_id),
+            ))
+        return options[:25]
 
     @privacy.command(name="optout", description="Opt out of passive channel translation of your messages")
     async def privacy_optout(self, interaction: discord.Interaction, enabled: bool) -> None:

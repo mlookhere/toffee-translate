@@ -38,14 +38,14 @@ The new Manage Messages grant is pending until PR #11 is merged and deployed. Ex
 
 If deletion fails because a permission is missing, restore the grant; the bot retries automatically while connected. Pending group deletions remain in SQLite until all members are confirmed deleted. No additional permission beyond the ledger is needed for recovery.
 
-## Planned optional setup grants (issue #13; not required or implemented yet)
+## Optional setup grants (issue #13; PR #16, unreleased)
 
 | Permission | Only needed for |
 | --- | --- |
-| Manage Channels | Automatic language-channel creation |
-| Manage Roles | Optional language-role assignment and channel permission overwrites |
+| Manage Channels | Optional automatic language-channel creation; both requester and bot need effective access in the primary channel and category (or guild for uncategorized channels) |
+| Manage Roles | Optional role-restricted channel creation; requester and bot need effective grants and hierarchy above the selected role. Member self-service assignment requires the bot's Manage Roles and role hierarchy. |
 
-Existing-channel setup must continue to work without these grants. Explicitly preview and confirm any access changes; never require Administrator or modify unrelated roles. Check the role hierarchy and effective channel overrides. 
+Existing-channel setup works without these grants. Automatic creation uses the primary category's inherited access or uncategorized default access, and refuses custom primary overwrites. No existing role/channel access rules are edited. A failed setup can leave a new unlinked channel; explicitly select it on retry.  Explicitly preview and confirm any access changes; never require Administrator or modify unrelated roles. Check the role hierarchy and effective channel overrides. 
 
 Pending source edits also retry on a fresh or resumed Discord session. Recovery fetches the latest original using Read Message History and reuses the existing mapped messages. No new permissions are needed.
 
@@ -60,3 +60,7 @@ M2 delivery recovery is autonomous; no administrator commands or user interventi
 Optional View Original Profile message action uses existing application commands and Read Message History. It returns the real speaker's profile privately, never the source channel or message link. No new bot grants, gateway intents or installation scopes.
 
 Native media metadata, spoiler fallback protection, silent delivery, link-preview suppression and current-room reaction validation use existing Attach Files, Embed Links, Read Message History and Add Reactions permissions. No new grants, intents or scopes.
+
+Role-restricted creation uses `create_role` together with `create_language`. Only an unmanaged role with zero server permissions is accepted; the primary must have default public access and no custom overwrites. The new channel denies View Channel to @everyone and permits it for the selected role and bot member. Discord administrators/owner bypass channel restrictions. No existing roles, memberships or channel overwrites are modified. The requester must already hold that role or be an administrator. This is visibility, not confidentiality between linked channels; all linked room messages still mirror across the room.
+
+Self-service authorization is disabled by default. `self_service:true` explicitly authorizes a dedicated zero-permission role for one non-age-restricted destination, provided there are no overwrites for the role in other channels. Administrators must reserve the role exclusively for language visibility (including third-party integrations). Authorization is scoped to the active room and invalidated on unlink or destination language change; `/mirror disable-role-access` revokes authorization without editing current memberships. Member-facing `/language access` changes one explicitly selected role on the invoking member only, after fresh role, member, channel and persisted authorization checks. No new intents or mandatory permissions. Discord permission changes cannot be atomic with a REST role mutation; administrators must keep these roles dedicated and revoke authorization before repurposing them.

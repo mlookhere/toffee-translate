@@ -1,3 +1,4 @@
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from translator_bot.db import (
     GuildSettings,
     LocalStore,
     UserSettings,
+    room_setup_snapshot,
 )
 
 
@@ -177,6 +179,196 @@ class LocalStoreTests(unittest.TestCase):
             store.initialize_sync()
             self.assertEqual(store.list_pending_room_edits_sync(), [(1, 10, 100)])
             self.assertFalse(store.pending_room_edit_scope_matches_sync(1, 10, 100))
+
+    def test_setup_links_multiple_languages_atomically_and_preserves_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            room = store.link_translation_channels_sync(1, 10, [(20, "en"), (30, "es")], 99, "ko")
+            self.assertEqual(room.primary_language, "ko")
+            self.assertEqual({m.channel_id: m.language for m in store.list_translation_room_channels_sync(room.room_id)},
+                             {10: "ko", 20: "en", 30: "es"})
+            self.assertEqual(store.link_translation_channel_sync(1, 20, 40, "zh", 99).primary_language, "ko")
+            self.assertTrue(store.set_translation_room_channel_language_sync(1, 10, "ja"))
+            self.assertEqual(store.get_translation_room_for_channel_sync(1, 40).primary_language, "ja")
+            self.assertTrue(store.room_route_active_sync(1, 20, 10, room.room_id, "ja"))
+            self.assertFalse(store.room_route_active_sync(1, 20, 10, room.room_id, "ko"))
+
+    def test_setup_conflict_never_partially_links_or_changes_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            other = store.link_translation_channel_sync(1, 30, 40, "es", 99)
+            with self.assertRaises(ValueError):
+                store.link_translation_channels_sync(1, 10, [(50, "fr"), (40, "ja")], 99, "zh")
+            self.assertIsNone(store.get_translation_room_for_channel_sync(1, 50))
+            self.assertEqual(store.get_translation_room_sync(room.room_id).primary_language, "en")
+            self.assertEqual(store.get_translation_room_for_channel_sync(1, 40).room_id, other.room_id)
+            with self.assertRaises(ValueError):
+                store.link_translation_channels_sync(1, 10, [(20, "ko"), (20, "es")], 99)
+
+    def test_repeat_setup_does_not_invalidate_existing_outbox_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            room = store.link_translation_channels_sync(1, 10, [(20, "ko"), (30, "es")], 99, "zh")
+            store.enqueue_room_deliveries_sync(1, 10, 100)
+            self.assertEqual(store.link_translation_channels_sync(
+                1, 10, [(20, "ko"), (30, "es")], 99, "zh",
+            ).room_id, room.room_id)
+            claim = store.claim_room_delivery_sync(1, 20, 0)
+            self.assertIsNotNone(claim)
+            self.assertTrue(store.room_delivery_scope_active_sync(claim))
+            self.assertEqual(store.set_translation_room_channel_language_sync(1, 10, "zh"), True)
+            self.assertTrue(store.room_delivery_scope_active_sync(claim))
+
+    def test_setup_snapshot_rejects_intervening_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            other = LocalStore(path)
+            empty = room_setup_snapshot(None, [])
+            room = store.link_translation_channels_sync(
+                1, 10, [(20, "ko")], 99, "en", expected_snapshot=empty,
+            )
+            def snapshot():
+                current, members = store.list_translation_rooms_sync(1, include_disabled=True)[0]
+                return room_setup_snapshot(current, members)
+
+            with self.assertRaisesRegex(ValueError, "changed after preview"):
+                store.link_translation_channels_sync(1, 10, [(30, "es")], 99, "zh", expected_snapshot=empty)
+            for change in (
+                lambda: other.set_translation_room_channel_language_sync(1, 20, "ja"),
+                lambda: other.link_translation_channel_sync(1, 10, 40, "fr", 98),
+                lambda: other.remove_translation_room_channel_sync(1, 40),
+            ):
+                before = snapshot()
+                change()
+                with self.assertRaisesRegex(ValueError, "changed after preview"):
+                    store.link_translation_channels_sync(1, 10, [(30, "es")], 99, "zh", expected_snapshot=before)
+                self.assertIsNone(store.get_translation_room_for_channel_sync(1, 30))
+                self.assertEqual(store.get_translation_room_sync(room.room_id).primary_language, "en")
+            self.assertEqual(store.link_translation_channels_sync(
+                1, 10, [(30, "es")], 99, "zh", expected_snapshot=snapshot(),
+            ).room_id, room.room_id)
+
+    def test_setup_snapshot_includes_disabled_members_and_service_access(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            before = room_setup_snapshot(room, store.list_translation_room_channels_sync(room.room_id))
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("UPDATE translation_room_channels SET enabled=0 WHERE channel_id=20")
+            with self.assertRaisesRegex(ValueError, "changed after preview"):
+                store.link_translation_channels_sync(1, 10, [(30, "es")], 99, "en", expected_snapshot=before)
+            current, members = store.list_translation_rooms_sync(1, include_disabled=True)[0]
+            self.assertEqual(len(members), 2)
+            self.assertEqual(len(store.list_translation_rooms_sync(1)[0][1]), 1)
+            store.set_developer_control_sync(1, "paused", 99)
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                store.link_translation_channels_sync(
+                    1, 10, [(30, "es")], 99, "en", expected_snapshot=room_setup_snapshot(current, members),
+                )
+            self.assertIsNone(store.get_translation_room_for_channel_sync(1, 30))
+ 
+
+    def test_self_service_role_persists_and_is_revocable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            store.link_translation_channels_sync(1, 10, [(20, "ko")], 99, "en",
+                expected_snapshot=room_setup_snapshot(None, []), self_service_role=(20, 50), expected_access_revision=store.room_access_revision_sync(1))
+            reopened = LocalStore(path)
+            reopened.initialize_sync()
+            self.assertEqual(reopened.list_room_language_roles_sync(1, 10), [(20, "ko", 50)])
+            self.assertEqual(reopened.list_room_language_roles_sync(2, 10), [])
+            self.assertEqual(reopened.list_room_language_roles_sync(1, 20), [])
+            self.assertTrue(reopened.revoke_room_language_role_sync(1, 20))
+            self.assertEqual(reopened.list_room_language_roles_sync(1, 10), [])
+
+    def test_self_service_role_conflict_rolls_back_room_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            empty = room_setup_snapshot(None, [])
+            store.link_translation_channels_sync(1, 10, [(20, "ko")], 99,
+                expected_snapshot=empty, self_service_role=(20, 50), expected_access_revision=store.room_access_revision_sync(1))
+            with self.assertRaisesRegex(ValueError, "another channel"):
+                store.link_translation_channels_sync(1, 30, [(40, "es")], 99,
+                    expected_snapshot=empty, self_service_role=(40, 50), expected_access_revision=store.room_access_revision_sync(1))
+            self.assertIsNone(store.get_translation_room_for_channel_sync(1, 40))
+
+    def test_self_service_role_invalidated_by_language_or_unlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            store.link_translation_channels_sync(1, 10, [(20, "ko")], 99,
+                expected_snapshot=room_setup_snapshot(None, []), self_service_role=(20, 50), expected_access_revision=store.room_access_revision_sync(1))
+            store.set_translation_room_channel_language_sync(1, 20, "es")
+            store.set_translation_room_channel_language_sync(1, 20, "ko")
+            self.assertEqual(store.list_room_language_roles_sync(1, 10), [])
+            room, members = store.list_translation_rooms_sync(1)[0]
+            store.link_translation_channels_sync(1, 10, [(20, "ko")], 99,
+                expected_snapshot=room_setup_snapshot(room, members), self_service_role=(20, 50), expected_access_revision=store.room_access_revision_sync(1))
+            store.remove_translation_room_channel_sync(1, 20)
+            store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            self.assertEqual(store.list_room_language_roles_sync(1, 10), [])
+
+    def test_self_service_role_paused_and_unconfirmed_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            with self.assertRaisesRegex(ValueError, "confirmed destination"):
+                store.link_translation_channels_sync(1, 10, [(20, "ko")], 99, self_service_role=(20, 50))
+            store.link_translation_channels_sync(1, 10, [(20, "ko")], 99,
+                expected_snapshot=room_setup_snapshot(None, []), self_service_role=(20, 50), expected_access_revision=store.room_access_revision_sync(1))
+            store.set_developer_control_sync(1, "paused", 99)
+            self.assertEqual(store.list_room_language_roles_sync(1, 10), [])
+
+    def test_stale_role_preview_cannot_restore_revoked_access_even_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            store.link_translation_channels_sync(1, 10, [(20, "ko")], 99,
+                expected_snapshot=room_setup_snapshot(None, []), self_service_role=(20, 50),
+                expected_access_revision=0)
+            room, members = store.list_translation_rooms_sync(1)[0]
+            snapshot = room_setup_snapshot(room, members)
+            revision = store.room_access_revision_sync(1)
+            self.assertTrue(store.revoke_room_language_role_sync(1, 20))
+            store = LocalStore(path)
+            store.initialize_sync()
+            with self.assertRaisesRegex(ValueError, "Language access changed"):
+                store.link_translation_channels_sync(1, 10, [(20, "ko"), (30, "es")], 99,
+                    expected_snapshot=snapshot, self_service_role=(20, 50), expected_access_revision=revision)
+            self.assertEqual(store.list_room_language_roles_sync(1, 10), [])
+            self.assertIsNone(store.get_translation_room_for_channel_sync(1, 30))
+            store.link_translation_channels_sync(1, 10, [(20, "ko")], 99,
+                expected_snapshot=snapshot, self_service_role=(20, 50),
+                expected_access_revision=store.room_access_revision_sync(1))
+            self.assertEqual(store.list_room_language_roles_sync(1, 10), [(20, "ko", 50)])
+            with self.assertRaisesRegex(ValueError, "Language access changed"):
+                store.link_translation_channels_sync(1, 10, [(20, "ko")], 99,
+                    expected_snapshot=snapshot, self_service_role=(20, 50), expected_access_revision=revision)
+
+    def test_explicit_revocation_invalidates_pending_first_grant_only_in_same_guild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            room, members = store.list_translation_rooms_sync(1)[0]
+            snapshot = room_setup_snapshot(room, members)
+            self.assertFalse(store.revoke_room_language_role_sync(1, 20))
+            self.assertEqual(store.room_access_revision_sync(2), 0)
+            with self.assertRaisesRegex(ValueError, "Language access changed"):
+                store.link_translation_channels_sync(1, 10, [(20, "ko")], 99,
+                    expected_snapshot=snapshot, self_service_role=(20, 50), expected_access_revision=0)
 
 
 if __name__ == "__main__":
