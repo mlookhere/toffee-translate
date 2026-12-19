@@ -168,6 +168,29 @@ class CTranslate2FastMT:
             shutil.rmtree(staging, ignore_errors=True)
             raise
 
+    @property
+    def busy(self) -> bool:
+        return self._translate_lock.locked() or self._load_lock.locked()
+
+    @staticmethod
+    async def _run_native(lock, timeout, function, *args):
+        """Keep native work serialized even after the caller times out or cancels."""
+        async with asyncio.timeout(timeout):
+            await lock.acquire()
+            try:
+                worker = asyncio.create_task(asyncio.to_thread(function, *args))
+            except BaseException:
+                lock.release()
+                raise
+
+            def finished(task):
+                lock.release()
+                if not task.cancelled():
+                    task.exception()  # Consume late failure after timeout/cancellation.
+
+            worker.add_done_callback(finished)
+            return await asyncio.shield(worker)
+
     async def prepare(self) -> None:
         if not self.enabled:
             raise FastMTUnavailable("FastMT is disabled.")
@@ -177,22 +200,22 @@ class CTranslate2FastMT:
             raise FastMTUnavailable(
                 f"FastMT model is not installed at {self.model_dir}. Run `scripts\\models.ps1 fastmt`."
             )
-        async with self._load_lock:
-            if self.loaded:
-                return
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(self._load_sync),
-                    timeout=self.load_timeout_seconds,
-                )
-            except TimeoutError as exc:
-                raise FastMTTimedOut(
-                    f"FastMT model loading exceeded {self.load_timeout_seconds}s."
-                ) from exc
-            except FastMTError:
-                raise
-            except Exception as exc:
-                raise FastMTUnavailable(f"Could not load FastMT: {exc}") from exc
+        try:
+            await self._run_native(
+                self._load_lock, self.load_timeout_seconds, self._load_if_needed,
+            )
+        except TimeoutError as exc:
+            raise FastMTTimedOut(
+                f"FastMT model loading exceeded {self.load_timeout_seconds}s."
+            ) from exc
+        except FastMTError:
+            raise
+        except Exception as exc:
+            raise FastMTUnavailable(f"Could not load FastMT ({type(exc).__name__}).") from exc
+
+    def _load_if_needed(self) -> None:
+        if not self.loaded:
+            self._load_sync()
 
     def _load_sync(self) -> None:
         try:
@@ -249,25 +272,19 @@ class CTranslate2FastMT:
                 "FastMT is still warming up; the live room path will use an immediate fallback instead of cold-loading."
             )
         started = time.perf_counter()
-        async with self._translate_lock:
-            try:
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self._translate_many_sync,
-                        text,
-                        src,
-                        [(target, code) for target, code in mapped if code is not None],
-                    ),
-                    timeout=self.timeout_seconds,
-                )
-            except TimeoutError as exc:
-                raise FastMTTimedOut(
-                    f"FastMT fan-out exceeded {self.timeout_seconds}s."
-                ) from exc
-            except FastMTError:
-                raise
-            except Exception as exc:
-                raise FastMTError(f"FastMT fan-out failed: {exc}") from exc
+        try:
+            result = await self._run_native(
+                self._translate_lock, self.timeout_seconds, self._translate_many_sync,
+                text, src, [(target, code) for target, code in mapped if code is not None],
+            )
+        except TimeoutError as exc:
+            raise FastMTTimedOut(
+                f"FastMT fan-out exceeded {self.timeout_seconds}s including queue wait."
+            ) from exc
+        except FastMTError:
+            raise
+        except Exception as exc:
+            raise FastMTError(f"FastMT fan-out failed ({type(exc).__name__}).") from exc
         self._last_latency_ms = (time.perf_counter() - started) * 1000.0
         return result
 
@@ -282,23 +299,20 @@ class CTranslate2FastMT:
         if tokenizer is None or translator is None:
             raise FastMTUnavailable("FastMT is not loaded.")
 
-        outputs: dict[str, list[str]] = {target: [] for target, _ in targets}
+        active = [(target, code) for target, code in targets
+                  if code in tokenizer.lang_code_to_token]
+        outputs: dict[str, list[str]] = {target: [] for target, _ in active}
         for piece in chunk_text(text, self.chunk_chars):
+            if not active:
+                break
             tokenizer.src_lang = source
             ids = tokenizer.encode(piece)
             source_tokens = tokenizer.convert_ids_to_tokens(ids)
             if not source_tokens:
-                continue
+                return {}
 
-            sources = [source_tokens for _ in targets]
-            prefixes: list[list[str]] = []
-            for _, target_code in targets:
-                try:
-                    prefixes.append([tokenizer.lang_code_to_token[target_code]])
-                except KeyError as exc:
-                    raise FastMTUnavailable(
-                        f"M2M100 tokenizer has no target language token for {target_code}."
-                    ) from exc
+            sources = [source_tokens for _ in active]
+            prefixes = [[tokenizer.lang_code_to_token[code]] for _, code in active]
 
             # Greedy decoding is deliberate here. This is the instant visible pass;
             # Qwen semantic refinement can improve difficult/slang messages later.
@@ -310,11 +324,11 @@ class CTranslate2FastMT:
                 return_scores=False,
                 max_decoding_length=max_decoding_length,
             )
-            if len(translated) != len(targets):
+            if len(translated) != len(active):
                 raise FastMTError("FastMT returned an unexpected batch size.")
 
-            for ((target, _), prefix, item) in zip(targets, prefixes, translated):
-                hypothesis = list(item.hypotheses[0])
+            for ((target, _), prefix, item) in zip(active, prefixes, translated):
+                hypothesis = list(item.hypotheses[0]) if item.hypotheses else []
                 # CTranslate2's M2M100 example returns the forced target token as
                 # the first generated token, so exclude it before detokenization.
                 if hypothesis and hypothesis[0] == prefix[0]:
@@ -322,12 +336,15 @@ class CTranslate2FastMT:
                 token_ids = tokenizer.convert_tokens_to_ids(hypothesis)
                 rendered = tokenizer.decode(token_ids, skip_special_tokens=True).strip()
                 if not rendered:
-                    raise FastMTError(f"FastMT returned empty output for {target}.")
+                    # A failed chunk invalidates this destination, not the entire batch.
+                    outputs.pop(target)
+                    continue
                 outputs[target].append(rendered)
+            active = [(target, code) for target, code in active if target in outputs]
 
         return {target: "\n".join(parts).strip() for target, parts in outputs.items() if parts}
 
     async def unload(self) -> None:
-        async with self._load_lock:
+        async with self._load_lock, self._translate_lock:
             self._translator = None
             self._tokenizer = None

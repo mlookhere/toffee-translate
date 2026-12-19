@@ -33,7 +33,7 @@ Human Discord message
                          /                 \
                        no                  yes
                        |                    |
-                       |           show original + Translating…
+                       |           defer unresolved destination
                        |                    |
                        +--------- edit in place when ready
                                 |
@@ -63,9 +63,9 @@ No quality result can be overwritten by a later lower-quality result. No live me
 - **Google NMT is the primary fast path when configured.** Google currently describes NMT as its fastest translation model and recommends it for real-time/latency-critical workloads.
 - **Local FastMT hedges after ~150 ms.** We do not wait for a cloud timeout before starting local work.
 - **Targets complete independently.** One slow Arabic/Chinese/etc. request cannot hold Korean/Spanish/etc. hostage.
-- **Soft first-visible deadline is 750 ms by default.** Whatever is ready is posted; unresolved destinations get a readable linked copy immediately and are edited later.
+- **Soft first-visible deadline is 750 ms by default.** Valid translations are posted; unresolved destinations wait for a valid result or autonomous retry. No foreign-language fallback is posted.
 - **Hard fast deadline is 4 seconds.** A provider cannot create an unbounded queue.
-- **Circuit breakers bypass unhealthy providers.** Rate limits/outages do not repeatedly stall new messages.
+- **Circuit breakers bypass unhealthy providers.** Rate limits/outages do not repeatedly stall new messages. In auto mode, a rejected Google result can try configured DeepL for that destination within the existing hard deadline.
 - **Persistent HTTP sessions reuse TLS/DNS connections.** Cloud warm-up happens at startup.
 - **FastMT is warm-only during live traffic.** Cold loading/conversion is owned by startup/setup, never by the Discord gateway task.
 - **Qwen is background-only for rooms.** It runs with fewer CPU threads and waits for the live local translation path to be idle.
@@ -189,7 +189,7 @@ Inside Discord, service developers (application owner or `OWNER_IDS`) can run:
 
 These commands expose global engine/provider diagnostics and are not available to customer server administrators. `/stats` remains a per-server usage view for users with Manage Server.
 
-`realtime-test` measures the actual first-visible race on the VPS instead of relying on synthetic estimates.
+`realtime-test` checks the provider race and fails if a target remains untranslated. Run `scripts\\models.ps1 performance-test --samples 20` for cold observations and warm p50/p95, coverage and quality completion across 1/3/8 destinations. Warm samples cycle through synthetic English, Korean, Chinese, Spanish and mixed-language chat. Run `scripts\\models.ps1 quality-test` to print first-pass and refined translations alongside intended meaning for bilingual review. Neither command measures Discord delivery or automatically rates linguistic quality. Soft-deadline coverage is conservative when a polling interval crosses the deadline. Cold misses are reported separately from warmed incomplete trials. Cloud providers may incur charges. Stop the live bot first to avoid CPU contention.
 
 ## Cold-start policy
 
@@ -199,7 +199,7 @@ On boot:
 2. CTranslate2 FastMT loads with priority.
 3. Qwen waits until FastMT warm-up finishes before loading.
 4. If a message arrives before FastMT is warm, cloud can translate it.
-5. If both cloud and FastMT are unavailable during the cold window, ToffeeTranslate creates the linked original-language copy rather than blocking or losing the message.
+5. If both cloud and FastMT are unavailable during the cold window, unresolved destinations are deferred for bounded automatic recovery; the human original stays untouched.
 6. Once engines recover, later messages automatically use them again; circuit breakers close after cooldown.
 
 See `ARCHITECTURE.md` for the full state/failure model.
