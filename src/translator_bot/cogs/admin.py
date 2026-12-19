@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from ..db import ChannelRule, GuildSettings
+from ..db import ChannelRule, GuildSettings, room_setup_snapshot
 from ..discord_utils import language_autocomplete, parse_targets, source_language_autocomplete
 from ..languages import (
     LANGUAGES,
@@ -357,7 +358,7 @@ async def _setup_preview(bot, interaction, primary_id, primary_language, destina
     if not bot.guild_access_allowed(guild.id):
         raise ValueError("ToffeeTranslate is unavailable in this server.")
     # Read the current configuration, not the cached routing lookup.
-    rooms = await bot.store.list_translation_rooms(guild.id)
+    rooms = await bot.store.list_translation_rooms(guild.id, include_disabled=True)
     selected = {primary_id, *(channel_id for channel_id, _ in destinations)}
     existing = next(((room, members) for room, members in rooms
                      if any(member.channel_id == primary_id for member in members)), None)
@@ -368,7 +369,12 @@ async def _setup_preview(bot, interaction, primary_id, primary_language, destina
             member.channel_id in selected for member in members
         ):
             raise ValueError("A selected channel already belongs to another translation room.")
-    current = {member.channel_id: member.language for member in existing[1]} if existing else {}
+    if existing and not existing[0].enabled:
+        raise ValueError("This room is disabled and cannot be changed through setup.")
+    members = existing[1] if existing else []
+    if any(member.channel_id == primary_id and not member.enabled for member in members):
+        raise ValueError("The primary channel is disabled and cannot be changed through setup.")
+    current = {member.channel_id: member.language for member in members if member.enabled}
     proposed = {**current, primary_id: primary_language, **dict(destinations)}
     channels = {}
     for channel_id in proposed:
@@ -381,7 +387,7 @@ async def _setup_preview(bot, interaction, primary_id, primary_language, destina
         if error:
             raise ValueError(error)
         channels[channel_id] = channel
-    snapshot = (existing[0].room_id if existing else None, tuple(sorted(current.items())))
+    snapshot = room_setup_snapshot(existing[0] if existing else None, members)
     lines = ["**Confirm translation room**", "Messages will be shared between all listed channels.",
              "Check that their audiences are appropriate. Existing channel permissions will not be changed.", ""]
     for channel_id, language in proposed.items():
@@ -435,14 +441,14 @@ class GuidedSetupView(discord.ui.View):
                 raise ValueError("The room changed after preview. Run /setup again.")
             await self.bot.store.link_translation_channels(
                 self.guild_id, self.primary_id, self.destinations,
-                self.requester_id, self.primary_language,
+                self.requester_id, self.primary_language, expected_snapshot=self.snapshot,
             )
             result = "Translation room configured. Existing unselected channels and permissions were preserved."
         except ValueError as exc:
             result = str(exc)
-        except (discord.HTTPException, RuntimeError):
+        except (discord.HTTPException, RuntimeError, sqlite3.Error):
             log.exception("Guided room setup failed for guild %s", self.guild_id)
-            result = "Could not prepare the room. No new room links were saved. Run /setup to retry."
+            result = "Setup could not finish. Check the current room using /mirror list before retrying."
         finally:
             self.stop()
         await interaction.edit_original_response(content=result, view=None)

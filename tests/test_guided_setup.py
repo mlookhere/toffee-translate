@@ -89,7 +89,9 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         view = await self.view()
         await view.confirm.callback(self.interaction)
         await view.confirm.callback(self.interaction)
-        self.bot.store.link_translation_channels.assert_awaited_once_with(100, 1, [(2, "ko")], 10, "en")
+        self.bot.store.link_translation_channels.assert_awaited_once_with(
+            100, 1, [(2, "ko")], 10, "en", expected_snapshot=view.snapshot,
+        )
         self.assertEqual(self.bot.bridge_webhooks.ensure_with_retry.await_count, 2)
 
     async def test_changed_permissions_after_preview_block_commit(self):
@@ -122,3 +124,18 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await view.interaction_check(self.interaction))
         await view.cancel.callback(self.interaction)
         self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_disabled_members_are_not_silently_enabled_by_preview(self):
+        self.bot.store.list_translation_rooms.return_value = [
+            (TranslationRoom(5, 100, 1), [TranslationRoomChannel(5, 100, 1, "en", True),
+                                         TranslationRoomChannel(5, 100, 3, "es", enabled=False)])
+        ]
+        snapshot, preview, _ = await self.preview()
+        self.assertNotIn("<#3>", preview)
+        self.assertIn((3, "es", False, False), snapshot[3])
+
+    async def test_transaction_rejection_is_reported(self):
+        view = await self.view()
+        self.bot.store.link_translation_channels.side_effect = ValueError("The room changed after preview. Run /setup again.")
+        await view.confirm.callback(self.interaction)
+        self.assertIn("changed after preview", self.interaction.edit_original_response.await_args.kwargs["content"])

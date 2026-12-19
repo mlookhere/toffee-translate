@@ -64,6 +64,20 @@ class TranslationRoomChannel:
     enabled: bool = True
 
 
+RoomSetupSnapshot = tuple[int | None, str | None, bool, tuple[tuple[int, str, bool, bool], ...]]
+
+
+def room_setup_snapshot(
+    room: TranslationRoom | None, members: list[TranslationRoomChannel],
+) -> RoomSetupSnapshot:
+    return (
+        room.room_id if room else None,
+        room.primary_language if room else None,
+        room.enabled if room else False,
+        tuple(sorted((m.channel_id, m.language, m.is_primary, m.enabled) for m in members)),
+    )
+
+
 @dataclass(slots=True)
 class BridgeWebhook:
     guild_id: int
@@ -517,6 +531,7 @@ class LocalStore:
     def link_translation_channels_sync(
         self, guild_id: int, source_channel_id: int, destinations: list[tuple[int, str]],
         created_by: int | None, primary_language: str | None = None,
+        *, expected_snapshot: RoomSetupSnapshot | None = None,
     ) -> TranslationRoom:
         """Apply a room configuration atomically, without moving existing members."""
         ids = [channel_id for channel_id, _ in destinations]
@@ -528,6 +543,28 @@ class LocalStore:
                 "SELECT * FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
                 (guild_id, source_channel_id),
             ).fetchone()
+            if expected_snapshot is not None:
+                room = None
+                members = []
+                if source is not None:
+                    row = conn.execute(
+                        "SELECT * FROM translation_rooms WHERE room_id=? AND guild_id=?",
+                        (source["room_id"], guild_id),
+                    ).fetchone()
+                    if row is None:
+                        raise ValueError("The room changed after preview. Run /setup again.")
+                    room = _room_from_sqlite(row)
+                    members = [_room_channel_from_sqlite(row) for row in conn.execute(
+                        "SELECT * FROM translation_room_channels WHERE room_id=?",
+                        (room.room_id,),
+                    )]
+                if room_setup_snapshot(room, members) != expected_snapshot:
+                    raise ValueError("The room changed after preview. Run /setup again.")
+                if conn.execute(
+                    "SELECT 1 FROM developer_guild_controls WHERE guild_id=?",
+                    (guild_id,),
+                ).fetchone():
+                    raise ValueError("ToffeeTranslate is unavailable in this server.")
             memberships = [
                 conn.execute(
                     "SELECT * FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
@@ -641,8 +678,11 @@ class LocalStore:
             ).fetchall()
         return [_room_channel_from_sqlite(row) for row in rows]
 
-    def list_translation_rooms_sync(self, guild_id: int) -> list[tuple[TranslationRoom, list[TranslationRoomChannel]]]:
+    def list_translation_rooms_sync(
+        self, guild_id: int, *, include_disabled: bool = False,
+    ) -> list[tuple[TranslationRoom, list[TranslationRoomChannel]]]:
         with self._connect() as conn:
+            conn.execute("BEGIN")
             room_rows = conn.execute(
                 "SELECT * FROM translation_rooms WHERE guild_id=? ORDER BY room_id", (guild_id,)
             ).fetchall()
@@ -652,10 +692,10 @@ class LocalStore:
                 channel_rows = conn.execute(
                     """
                     SELECT * FROM translation_room_channels
-                    WHERE room_id=? AND enabled=1
+                    WHERE room_id=? AND (enabled=1 OR ?)
                     ORDER BY is_primary DESC, channel_id
                     """,
-                    (room.room_id,),
+                    (room.room_id, include_disabled),
                 ).fetchall()
                 result.append((room, [_room_channel_from_sqlite(row) for row in channel_rows]))
         return result
@@ -1592,10 +1632,11 @@ class StateStore:
     async def link_translation_channels(
         self, guild_id: int, source_channel_id: int, destinations: list[tuple[int, str]],
         created_by: int | None, primary_language: str | None = None,
+        *, expected_snapshot: RoomSetupSnapshot | None = None,
     ) -> TranslationRoom:
         room = await asyncio.to_thread(
             self.local.link_translation_channels_sync, guild_id, source_channel_id,
-            destinations, created_by, primary_language,
+            destinations, created_by, primary_language, expected_snapshot=expected_snapshot,
         )
         for member in await self.list_translation_room_channels(room.room_id):
             self.room_cache.pop((guild_id, member.channel_id))
@@ -1624,8 +1665,10 @@ class StateStore:
     async def list_translation_room_channels(self, room_id: int) -> list[TranslationRoomChannel]:
         return await asyncio.to_thread(self.local.list_translation_room_channels_sync, room_id)
 
-    async def list_translation_rooms(self, guild_id: int) -> list[tuple[TranslationRoom, list[TranslationRoomChannel]]]:
-        return await asyncio.to_thread(self.local.list_translation_rooms_sync, guild_id)
+    async def list_translation_rooms(
+        self, guild_id: int, *, include_disabled: bool = False,
+    ) -> list[tuple[TranslationRoom, list[TranslationRoomChannel]]]:
+        return await asyncio.to_thread(self.local.list_translation_rooms_sync, guild_id, include_disabled=include_disabled)
 
     async def set_translation_room_channel_language(self, guild_id: int, channel_id: int, language: str) -> bool:
         room = await self.get_translation_room_for_channel(guild_id, channel_id)

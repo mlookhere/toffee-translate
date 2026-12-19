@@ -9,6 +9,7 @@ from translator_bot.db import (
     GuildSettings,
     LocalStore,
     UserSettings,
+    room_setup_snapshot,
 )
 
 
@@ -220,6 +221,58 @@ class LocalStoreTests(unittest.TestCase):
             self.assertTrue(store.room_delivery_scope_active_sync(claim))
             self.assertEqual(store.set_translation_room_channel_language_sync(1, 10, "zh"), True)
             self.assertTrue(store.room_delivery_scope_active_sync(claim))
+
+    def test_setup_snapshot_rejects_intervening_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            other = LocalStore(path)
+            empty = room_setup_snapshot(None, [])
+            room = store.link_translation_channels_sync(
+                1, 10, [(20, "ko")], 99, "en", expected_snapshot=empty,
+            )
+            def snapshot():
+                current, members = store.list_translation_rooms_sync(1, include_disabled=True)[0]
+                return room_setup_snapshot(current, members)
+
+            with self.assertRaisesRegex(ValueError, "changed after preview"):
+                store.link_translation_channels_sync(1, 10, [(30, "es")], 99, "zh", expected_snapshot=empty)
+            for change in (
+                lambda: other.set_translation_room_channel_language_sync(1, 20, "ja"),
+                lambda: other.link_translation_channel_sync(1, 10, 40, "fr", 98),
+                lambda: other.remove_translation_room_channel_sync(1, 40),
+            ):
+                before = snapshot()
+                change()
+                with self.assertRaisesRegex(ValueError, "changed after preview"):
+                    store.link_translation_channels_sync(1, 10, [(30, "es")], 99, "zh", expected_snapshot=before)
+                self.assertIsNone(store.get_translation_room_for_channel_sync(1, 30))
+                self.assertEqual(store.get_translation_room_sync(room.room_id).primary_language, "en")
+            self.assertEqual(store.link_translation_channels_sync(
+                1, 10, [(30, "es")], 99, "zh", expected_snapshot=snapshot(),
+            ).room_id, room.room_id)
+
+    def test_setup_snapshot_includes_disabled_members_and_service_access(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            before = room_setup_snapshot(room, store.list_translation_room_channels_sync(room.room_id))
+            with sqlite3.connect(path) as conn:
+                conn.execute("UPDATE translation_room_channels SET enabled=0 WHERE channel_id=20")
+            with self.assertRaisesRegex(ValueError, "changed after preview"):
+                store.link_translation_channels_sync(1, 10, [(30, "es")], 99, "en", expected_snapshot=before)
+            current, members = store.list_translation_rooms_sync(1, include_disabled=True)[0]
+            self.assertEqual(len(members), 2)
+            self.assertEqual(len(store.list_translation_rooms_sync(1)[0][1]), 1)
+            store.set_developer_control_sync(1, "paused", 99)
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                store.link_translation_channels_sync(
+                    1, 10, [(30, "es")], 99, "en", expected_snapshot=room_setup_snapshot(current, members),
+                )
+            self.assertIsNone(store.get_translation_room_for_channel_sync(1, 30))
 
 
 if __name__ == "__main__":
