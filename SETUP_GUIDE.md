@@ -1,4 +1,4 @@
-# ToffeeTranslate v1.7.0 — complete setup guide
+# ToffeeTranslate — complete setup guide
 
 This guide assumes a clean Windows Server machine. The example installation path is:
 
@@ -411,7 +411,7 @@ On startup, expect this sequence:
 4. Qwen warm-up after FastMT warm-up.
 5. Application commands synchronize.
 
-A message arriving during local cold start can still use configured cloud NMT. If cloud is absent too, the bridge creates a readable linked original-language copy instead of blocking.
+A message arriving during local cold start can still use configured cloud NMT. If no valid translation is available, that destination remains unpublished until a valid result arrives. The bot never posts an untranslated placeholder into a different-language room.
 
 ---
 
@@ -513,7 +513,7 @@ Text should not wait on a slow attachment download; when necessary the first cop
 
 ### Edits/deletes/replies
 
-Verify edits/deletes propagate; translated replies show the referenced author and excerpt **above** the translated message, with a jump link to the corresponding destination copy. Click the original author name at the top of the translation embed to open the original author’s Discord profile. The ToffeeTranslate webhook header is the app identity, not the original user.
+Verify edits/deletes propagate; translated replies show the referenced author and excerpt **above** the translated message, with a jump link to the corresponding destination copy. The webhook uses the original author's display name and avatar where supported; Discord retains its own APP identity indicator. Normal messages are not wrapped in translation embeds.
 
 ---
 
@@ -594,38 +594,9 @@ Do not enable `FAST_CLOUD_PROVIDER=race` casually; racing two paid providers can
 
 ---
 
-# 21. Updating from v1.6 or earlier
+# 21. Updating an existing installation
 
-Back up first:
-
-```powershell
-Copy-Item .env .env.before-v1.7.0
-Copy-Item data\translator_bot.sqlite3 data\translator_bot.sqlite3.before-v1.7.0
-```
-
-Preserve:
-
-```text
-.env
-data\translator_bot.sqlite3
-data\qwen\
-data\fastmt\
-data\m2m100\
-data\argos-packages\
-```
-
-Replace application/source/scripts with v1.7, then:
-
-```powershell
-.\scripts\install.ps1
-.\scripts\optimize-vps.ps1
-.\scripts\models.ps1 cloud-test
-.\scripts\models.ps1 realtime-test
-.\scripts\self-check.ps1
-.\scripts\run.ps1
-```
-
-There is no Supabase dependency. Persistent state remains SQLite-only.
+Follow [UPGRADE.md](UPGRADE.md) for a side-by-side installation, verified SQLite snapshot and rollback. Do not rerun the setup wizard or optimizer on existing configuration. Preserve your current room mappings and model files.
 
 ---
 
@@ -655,9 +626,9 @@ The standard TLLM model resource is built automatically.
 
 Create a current Gemini auth key in AI Studio and review current API restrictions. Do not reuse a Cloud Translation-only restricted key for Gemini.
 
-## First message shows `Translating…`
+## A destination has no translation yet
 
-That is an intentional safety state, not message loss. It means no acceptable provider result beat the soft deadline. The bot should edit the same webhook copy when the bounded fast/quality result arrives. Run `/performance` and `models.ps1 realtime-test` to identify which tier is slow.
+No acceptable result has been delivered. Strict room mode does not publish untranslated placeholders; the bot attempts bounded recovery and delivers valid translations when available. Operators can use `/performance` and `models.ps1 realtime-test` with synthetic input to investigate.
 
 ## Qwen is slow
 
