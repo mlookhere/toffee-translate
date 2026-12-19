@@ -929,6 +929,29 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.finish_mapped_room_delivery.assert_awaited_once_with(delivery.key)
         self.store.mark_room_delivery_uncertain.assert_not_awaited()
 
+    async def test_pause_during_claim_preparation_never_sends(self):
+        from translator_bot.db import RoomDelivery
+        delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 0, 0)
+        self.store.claim_room_delivery.return_value = delivery
+        async def prepare(*args):
+            self.bot.guild_access_allowed = lambda _: False
+            return True
+        self.store.prepare_room_delivery_parts.side_effect = prepare
+        self.assertFalse(await self.cog._deliver_queued_room_copy(
+            self.message, None, self.member, delivery, rendered="Translated",
+            translated=False, prepared_attachments=(),
+        ))
+        self.webhook.send.assert_not_awaited()
+        self.store.retry_room_delivery.assert_awaited_once()
+        self.store.mark_room_delivery_uncertain.assert_not_awaited()
+
+    async def test_pause_during_live_route_read_rejects_stale_result(self):
+        async def route(*args):
+            self.bot.guild_access_allowed = lambda _: False
+            return True
+        self.store.room_route_active.side_effect = route
+        self.assertFalse(await self.cog._room_route_active((1, 10, 100), 20, 1, "ko"))
+
     async def test_queued_delivery_without_claim_never_sends(self):
         from translator_bot.db import RoomDelivery
         delivery = RoomDelivery(1, 10, 100, 20, 1, "ko", "src", "dst", "pending", 0, 0)

@@ -277,7 +277,8 @@ class ListenerCog(commands.Cog):
                 return False
             if index == 0 and not await self.bot.store.prepare_room_delivery_parts(key, total):
                 return False
-            if not self._room_delivery_current(key[:3], kwargs.get("version")):
+            if (not self.bot.guild_access_allowed(key[0])
+                    or not self._room_delivery_current(key[:3], kwargs.get("version"))):
                 return False
             possibly_sent += 1
             return True
@@ -810,9 +811,9 @@ class ListenerCog(commands.Cog):
         self, key: tuple[int, int, int], destination_channel_id: int,
         room_id: int, language: str,
     ) -> bool:
-        return self.bot.guild_access_allowed(key[0]) and await self.bot.store.room_route_active(
+        return (self.bot.guild_access_allowed(key[0]) and await self.bot.store.room_route_active(
             key[0], key[1], destination_channel_id, room_id, language,
-        )
+        ) and self.bot.guild_access_allowed(key[0]))
 
     async def _safe_send_pretranslated_room_copy(
         self,
@@ -2025,6 +2026,8 @@ class ListenerCog(commands.Cog):
         try:
             source = rule.source_language or await self.bot.engine.detect_language(message.content)
             for target in rule.target_languages:
+                if not self.bot.guild_access_allowed(message.guild.id):
+                    return
                 if target == source:
                     continue
                 result = await self.bot.engine.translate(message.content, target, source)
@@ -2269,10 +2272,14 @@ class ListenerCog(commands.Cog):
             if author_settings.opt_out:
                 return
             await self.bot.app_emojis.prewarm(message.content)
+            if not self.bot.guild_access_allowed(payload.guild_id):
+                return
             result = await self.bot.engine.translate(message.content, target, "auto")
             result.translated = await self.bot.app_emojis.rewrite(result.translated)
             embeds = translation_embeds(result, title_prefix=f"Flag translation • {message.author.display_name}")
             for embed in embeds:
+                if not self.bot.guild_access_allowed(payload.guild_id):
+                    return
                 await message.reply(
                     embed=embed,
                     mention_author=False,

@@ -146,6 +146,21 @@ class LocalStoreTests(unittest.TestCase):
             self.assertFalse(store.room_route_active_sync(1, 10, 20, room.room_id, "es"))
             self.assertTrue(store.room_route_active_sync(1, 30, 20, other.room_id, "es"))
 
+    def test_persisted_service_restrictions_block_live_route_across_store_instances(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            other = store.link_translation_channel_sync(2, 30, 40, "ko", 99)
+            route = (1, 10, 20, room.room_id, "ko")
+            for status in ("paused", "banned"):
+                LocalStore(path).set_developer_control_sync(1, status, 99)
+                self.assertFalse(store.room_route_active_sync(*route))
+                self.assertTrue(store.room_route_active_sync(2, 30, 40, other.room_id, "ko"))
+            LocalStore(path).set_developer_control_sync(1, "active", 99)
+            self.assertTrue(store.room_route_active_sync(*route))
+
     def test_pending_edit_scope_rejects_topology_changes_and_accepts_new_edit(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.sqlite3"

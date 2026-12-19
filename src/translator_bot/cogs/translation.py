@@ -82,11 +82,15 @@ class TranslationCog(commands.Cog):
         try:
             if target is None:
                 target = await self._user_target(interaction)
+            if not self.bot.guild_access_allowed(interaction.guild_id):
+                await interaction.followup.send("ToffeeTranslate is unavailable in this server.", ephemeral=True)
+                return
             result = await self.bot.engine.translate(text, target, source)
             result.translated = await self.bot.app_emojis.rewrite(result.translated)
             embeds = translation_embeds(result)
             for embed in embeds:
                 if not self.bot.guild_access_allowed(interaction.guild_id):
+                    await interaction.followup.send("ToffeeTranslate is unavailable in this server.", ephemeral=True)
                     return
                 await interaction.followup.send(
                     embed=embed,
@@ -96,7 +100,7 @@ class TranslationCog(commands.Cog):
             await self.bot.store.record_usage(interaction.guild_id or 0, len(text))
         except TranslationError as exc:
             await self.bot.store.record_usage(interaction.guild_id or 0, len(text), error=True)
-            await interaction.followup.send(f"Translation failed: {exc}", ephemeral=True)
+            await interaction.followup.send("Translation failed. Please try again.", ephemeral=True)
 
     @language.command(name="set", description="Override the language used for your translations")
     @app_commands.describe(language="Choose a language, or select 'Use my Discord client language'")
@@ -257,6 +261,13 @@ class TranslationCog(commands.Cog):
         By default the target comes from interaction.locale, i.e. the invoking user's
         selected Discord client language. A /language set override takes precedence.
         """
+        if (getattr(message.guild, "id", None) != interaction.guild_id
+                or message.channel.id != interaction.channel_id
+                or not self.bot.guild_access_allowed(interaction.guild_id)
+                or (interaction.guild_id is not None and
+                    (not interaction.permissions.view_channel or not interaction.permissions.read_message_history))):
+            await interaction.response.send_message("That message is unavailable.", ephemeral=True)
+            return
         text = room_message_text(message)
         if not text.strip():
             await interaction.response.send_message("That message has no text to translate.", ephemeral=True)
@@ -265,13 +276,19 @@ class TranslationCog(commands.Cog):
             await interaction.response.send_message("That message is too long for this bot's configured limit.", ephemeral=True)
             return
 
-        target = await self._user_target(interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
+            target = await self._user_target(interaction)
             await self.bot.app_emojis.prewarm(text)
+            if not self.bot.guild_access_allowed(interaction.guild_id):
+                await interaction.followup.send("ToffeeTranslate is unavailable in this server.", ephemeral=True)
+                return
             result = await self.bot.engine.translate(text, target, "auto")
             result.translated = await self.bot.app_emojis.rewrite(result.translated)
             for embed in translation_embeds(result, title_prefix=f"{room_author_name(message)}'s message"):
+                if not self.bot.guild_access_allowed(interaction.guild_id):
+                    await interaction.followup.send("ToffeeTranslate is unavailable in this server.", ephemeral=True)
+                    return
                 await interaction.followup.send(
                     embed=embed,
                     ephemeral=True,
@@ -280,7 +297,7 @@ class TranslationCog(commands.Cog):
             await self.bot.store.record_usage(interaction.guild_id or 0, len(text))
         except TranslationError as exc:
             await self.bot.store.record_usage(interaction.guild_id or 0, len(text), error=True)
-            await interaction.followup.send(f"Translation failed: {exc}", ephemeral=True)
+            await interaction.followup.send("Translation failed. Please try again.", ephemeral=True)
 
 
 async def setup(bot) -> None:

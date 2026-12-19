@@ -949,11 +949,18 @@ class AdminCog(commands.Cog):
             translate_bots=translate_bots,
             reply_mode=reply_mode,
         )
-        await self.bot.store.save_channel_rule(rule)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with guild_setup_lock(interaction.guild_id):
+            if not self.bot.guild_access_allowed(interaction.guild_id):
+                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+                return
+            if not _member_can_manage_guild(interaction):
+                await interaction.edit_original_response(content="You need Manage Server to use this command.")
+                return
+            await self.bot.store.save_channel_rule(rule)
         names = ", ".join(f"{language_name(code)} (`{code}`)" for code in parsed_targets)
-        await interaction.response.send_message(
-            f"Auto-translation enabled in {channel.mention} → {names}. Source: **{language_name(rule.source_language) if rule.source_language else 'automatic'}**.",
-            ephemeral=True,
+        await interaction.edit_original_response(
+            content=f"Auto-translation enabled in {channel.mention} → {names}. Source: **{language_name(rule.source_language) if rule.source_language else 'automatic'}**.",
         )
 
     @autotranslate.command(name="remove", description="Disable passive translation in a text channel")
@@ -961,8 +968,16 @@ class AdminCog(commands.Cog):
     async def autotranslate_remove(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
         if not await self._require_manage_guild(interaction):
             return
-        await self.bot.store.delete_channel_rule(interaction.guild_id, channel.id)
-        await interaction.response.send_message(f"Auto-translation removed from {channel.mention}.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with guild_setup_lock(interaction.guild_id):
+            if not self.bot.guild_access_allowed(interaction.guild_id):
+                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+                return
+            if not _member_can_manage_guild(interaction):
+                await interaction.edit_original_response(content="You need Manage Server to use this command.")
+                return
+            await self.bot.store.delete_channel_rule(interaction.guild_id, channel.id)
+        await interaction.edit_original_response(content=f"Auto-translation removed from {channel.mention}.")
 
     @autotranslate.command(name="list", description="List passive translation channels")
     @app_commands.default_permissions(manage_guild=True)

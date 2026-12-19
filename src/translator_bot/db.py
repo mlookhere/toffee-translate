@@ -771,6 +771,7 @@ class LocalStore:
                   AND src.guild_id=r.guild_id AND src.channel_id=? AND src.enabled=1
                   AND dst.guild_id=r.guild_id AND dst.channel_id=? AND dst.enabled=1
                   AND dst.language=? AND COALESCE(g.enabled, 1)=1
+                  AND NOT EXISTS (SELECT 1 FROM developer_guild_controls c WHERE c.guild_id=r.guild_id)
                 """,
                 (room_id, guild_id, origin_channel_id, destination_channel_id, language),
             ).fetchone() is not None
