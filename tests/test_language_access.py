@@ -8,7 +8,7 @@ import discord
 from translator_bot.cogs.translation import TranslationCog
 from translator_bot.cogs.admin import AdminCog
 from translator_bot.cogs.developer import update_control
-from translator_bot.room_access import access_choice, language_access_options, set_language_access
+from translator_bot.room_access import access_choice, guild_setup_lock, language_access_options, set_language_access
 
 
 class LanguageAccessTests(unittest.IsolatedAsyncioTestCase):
@@ -241,3 +241,22 @@ class LanguageAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await update_control(self.bot, 100, "paused", 99, expected_status="active"))
         self.bot.store.local.set_developer_control_sync.assert_not_called()
         self.assertEqual(self.bot.guild_controls[100], "banned")
+
+
+class GuildSetupLockTests(unittest.TestCase):
+    def test_retained_contended_lock_is_not_reused_on_new_event_loop(self):
+        async def contend():
+            lock = guild_setup_lock(100)
+            self.assertIs(lock, guild_setup_lock(100))
+            self.assertIsNot(lock, guild_setup_lock(101))
+            async with lock:
+                waiter = asyncio.create_task(lock.acquire())
+                await asyncio.sleep(0)
+                self.assertFalse(waiter.done())
+            await waiter
+            lock.release()
+            return lock
+
+        first = asyncio.run(contend())
+        second = asyncio.run(contend())
+        self.assertIsNot(first, second)

@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from ..room_access import _setup_locks
+from ..room_access import guild_setup_lock
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 10
@@ -20,7 +20,7 @@ def known_guilds(bot) -> list[int]:
 async def update_control(bot, guild_id: int, status: str, actor_id: int, reason: str = "",
                          *, expected_status: str | None = None) -> bool:
     # Serialize service restrictions with guided setup and member role mutations.
-    async with _setup_locks.setdefault(guild_id, asyncio.Lock()):
+    async with guild_setup_lock(guild_id):
         if expected_status is not None and bot.guild_controls.get(guild_id, "active") != expected_status:
             return False
         await asyncio.to_thread(

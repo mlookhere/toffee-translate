@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import sqlite3
 from dataclasses import dataclass
@@ -11,7 +10,7 @@ from discord.ext import commands
 
 from ..db import ChannelRule, GuildSettings, room_setup_snapshot
 from ..room_access import (
-    _setup_locks, _overwrite_signature, _permission_signature,
+    guild_setup_lock, _overwrite_signature, _permission_signature,
     _validate_self_service_scope, _fresh_setup_channels, _visibility_overwrites,
 )
 from ..discord_utils import language_autocomplete, parse_targets, source_language_autocomplete
@@ -112,7 +111,7 @@ async def _configure_room_link(
     except (discord.Forbidden, discord.HTTPException, RuntimeError) as exc:
         raise ValueError(f"I could not prepare the translation webhooks: {exc}") from exc
 
-    async with _setup_locks.setdefault(guild.id, asyncio.Lock()):
+    async with guild_setup_lock(guild.id):
         if not bot.guild_access_allowed(guild.id):
             raise ValueError("ToffeeTranslate is unavailable in this server.")
         room = await bot.store.link_translation_channel(
@@ -531,7 +530,7 @@ class GuidedSetupView(discord.ui.View):
         created = None
         attempted_creation = False
         try:
-            lock = _setup_locks.setdefault(self.guild_id, asyncio.Lock())
+            lock = guild_setup_lock(self.guild_id)
             async with lock:
                 if self.self_service and (self.access_revision is None or
                         await self.bot.store.room_access_revision(self.guild_id) != self.access_revision):
@@ -789,7 +788,7 @@ class AdminCog(commands.Cog):
             await interaction.response.send_message("You must be able to view that channel.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        lock = _setup_locks.setdefault(interaction.guild_id, asyncio.Lock())
+        lock = guild_setup_lock(interaction.guild_id)
         async with lock:
             if not self.bot.guild_access_allowed(interaction.guild_id):
                 await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
@@ -841,7 +840,7 @@ class AdminCog(commands.Cog):
         if not await self._require_manage_guild(interaction):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+        async with guild_setup_lock(interaction.guild_id):
             if not self.bot.guild_access_allowed(interaction.guild_id):
                 await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
                 return
@@ -859,7 +858,7 @@ class AdminCog(commands.Cog):
         if not await self._require_manage_guild(interaction):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+        async with guild_setup_lock(interaction.guild_id):
             if not self.bot.guild_access_allowed(interaction.guild_id):
                 await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
                 return
@@ -877,7 +876,7 @@ class AdminCog(commands.Cog):
             await interaction.response.send_message("Choose a valid target language.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+        async with guild_setup_lock(interaction.guild_id):
             if not self.bot.guild_access_allowed(interaction.guild_id):
                 await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
                 return
@@ -1004,7 +1003,7 @@ class AdminCog(commands.Cog):
             reaction_enabled=reaction_translation,
         )
         await interaction.response.defer(ephemeral=True, thinking=True)
-        async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+        async with guild_setup_lock(interaction.guild_id):
             if not self.bot.guild_access_allowed(interaction.guild_id):
                 await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
                 return

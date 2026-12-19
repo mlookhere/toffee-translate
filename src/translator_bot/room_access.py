@@ -9,6 +9,13 @@ import discord
 _setup_locks = WeakValueDictionary()
 
 
+def guild_setup_lock(guild_id: int) -> asyncio.Lock:
+    # asyncio locks belong to the event loop that awaits them. A retained lock
+    # from a stopped loop must not be reused by a new bot or test loop.
+    key = (asyncio.get_running_loop(), guild_id)
+    return _setup_locks.setdefault(key, asyncio.Lock())
+
+
 def _overwrite_signature(channel):
     return _permission_signature(channel.overwrites)
 
@@ -63,7 +70,7 @@ async def set_language_access(bot, interaction, selection, enabled):
     if not _can_request(bot, interaction):
         raise ValueError(unavailable)
     guild = interaction.guild
-    lock = _setup_locks.setdefault(guild.id, asyncio.Lock())
+    lock = guild_setup_lock(guild.id)
     async with lock:
         rows = await language_access_options(bot, interaction)
         chosen = next((row for row in rows if access_choice(*row) == selection), None)
