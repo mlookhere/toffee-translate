@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = {
     ".env.example", "LICENSE", "pyproject.toml", "requirements.txt",
-    "README.md", "SETUP_GUIDE.md", "ARCHITECTURE.md", "ARCHITECTURE_REVIEW.md",
+    "README.md", "UPGRADE.md", "SETUP_GUIDE.md", "ARCHITECTURE.md", "ARCHITECTURE_REVIEW.md",
     "CHANGELOG.md", "CLOUD_PRIVACY_AND_TERMS.md", "DEPLOYMENT_CHECKLIST.md",
     "PERFORMANCE_ARCHITECTURE.md", "PERMISSIONS.md",
 }
