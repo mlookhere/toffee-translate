@@ -27,9 +27,20 @@ class ToffeeCommandTree(app_commands.CommandTree):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.guild_id is None or self.client.guild_access_allowed(interaction.guild_id):
             return True
-        if interaction.command is not None and interaction.command.name == "developer":
-            return await self.client.developer_authorized(interaction.user)
-        await interaction.response.send_message("ToffeeTranslate is unavailable in this server.", ephemeral=True)
+        # The tree-wide check can run before discord.py resolves interaction.command.
+        # Only the exact developer slash command may bypass a suspended guild.
+        data = interaction.data or {}
+        if (
+            interaction.type is discord.InteractionType.application_command
+            and data.get("type") == discord.AppCommandType.chat_input.value
+            and data.get("name") == "developer"
+            and await self.client.developer_authorized(interaction.user)
+        ):
+            return True
+        if interaction.type is discord.InteractionType.autocomplete:
+            await interaction.response.autocomplete([])
+        else:
+            await interaction.response.send_message("ToffeeTranslate is unavailable in this server.", ephemeral=True)
         return False
 
 
