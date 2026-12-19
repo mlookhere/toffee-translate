@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from translator_bot.db import GuildSettings, LocalStore
-from translator_bot.cogs.developer import ActionConfirm, DeveloperCog, enforce_banned_guild, update_control
+from translator_bot.cogs.developer import ActionConfirm, DeveloperCog, DeveloperPanel, enforce_banned_guild, update_control
 from translator_bot.room_access import guild_setup_lock
 
 
@@ -87,6 +87,7 @@ class DeveloperConfirmationTests(unittest.IsolatedAsyncioTestCase):
         await view.confirm.callback(self.interaction)
         self.local.set_developer_control_sync.assert_called_once_with(123, "banned", 999, "")
         self.guild.leave.assert_awaited_once()
+        self.local.record_developer_action_sync.assert_called_once_with(123, 999, "ban_leave_confirmed")
         self.assertEqual(self.bot.guild_controls, {123: "banned"})
 
     async def test_cancel_cannot_be_followed_by_mutation(self):
@@ -135,6 +136,82 @@ class DeveloperConfirmationTests(unittest.IsolatedAsyncioTestCase):
         await view.confirm.callback(self.interaction)
         self.assertEqual(self.bot.guild_controls, {123: "banned"})
         self.assertIn("Service remains blocked", self.interaction.edit_original_response.await_args.kwargs["content"])
+        self.local.record_developer_action_sync.assert_called_once_with(123, 999, "ban_leave_unconfirmed")
+
+    async def test_other_developer_cannot_confirm_original_owners_action(self):
+        view = ActionConfirm(self.panel, "ban", 123)
+        self.interaction.user.id = 888
+        await view.confirm.callback(self.interaction)
+        self.guild.leave.assert_not_awaited()
+        self.local.set_developer_control_sync.assert_not_called()
+
+    async def test_leave_audit_records_attempt_and_result(self):
+        view = ActionConfirm(self.panel, "leave", 123)
+        await view.confirm.callback(self.interaction)
+        self.assertEqual([call.args for call in self.local.record_developer_action_sync.call_args_list],
+                         [(123, 999, "leave"), (123, 999, "leave_confirmed")])
+
+    async def test_audit_failure_does_not_misreport_successful_removal(self):
+        self.local.record_developer_action_sync.side_effect = [None, sqlite3.OperationalError("disk full")]
+        view = ActionConfirm(self.panel, "leave", 123)
+        await view.confirm.callback(self.interaction)
+        self.guild.leave.assert_awaited_once()
+        result = self.interaction.edit_original_response.await_args.kwargs["content"]
+        self.assertIn("Left server", result)
+        self.assertIn("Audit outcome could not be saved", result)
+
+
+class DeveloperPanelTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.guilds = {i: SimpleNamespace(id=i, name=f"Server {i}", member_count=5, owner_id=1)
+                       for i in (123, 456)}
+        self.local = SimpleNamespace(set_developer_control_sync=Mock(), list_developer_audit_sync=Mock(return_value=[]))
+        self.bot = SimpleNamespace(guilds=list(self.guilds.values()), guild_controls={},
+            get_guild=self.guilds.get, developer_authorized=AsyncMock(return_value=True),
+            store=SimpleNamespace(local=self.local, list_translation_rooms=AsyncMock(return_value=[]),
+                get_usage=AsyncMock(return_value=dict(translations=0, characters=0, errors=0))))
+        self.interaction = SimpleNamespace(user=SimpleNamespace(id=999),
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
+            edit_original_response=AsyncMock(), followup=SimpleNamespace(send=AsyncMock()))
+        self.panel = DeveloperPanel(self.bot, 999, 123)
+
+    def button(self, label):
+        return next(item for item in self.panel.children if getattr(item, "label", None) == label)
+
+    async def test_stale_button_cannot_mutate_new_selection(self):
+        old = self.button("Pause / Resume")
+        self.panel.selected = 456
+        self.panel._render_controls()
+        await old.callback(self.interaction)
+        self.local.set_developer_control_sync.assert_not_called()
+
+    async def test_stale_status_cannot_toggle_new_state(self):
+        old = self.button("Pause / Resume")
+        self.bot.guild_controls[123] = "paused"
+        await old.callback(self.interaction)
+        self.local.set_developer_control_sync.assert_not_called()
+
+    async def test_concurrent_button_is_rejected_while_panel_busy(self):
+        self.panel.busy = True
+        await self.button("Ban / Unban").callback(self.interaction)
+        self.interaction.response.edit_message.assert_not_awaited()
+
+    async def test_authorization_rechecked_inside_lock(self):
+        self.bot.developer_authorized.side_effect = [True, False, False]
+        await self.button("Pause / Resume").callback(self.interaction)
+        self.local.set_developer_control_sync.assert_not_called()
+        self.assertIn("Developer access required", self.interaction.edit_original_response.await_args.kwargs["content"])
+
+    async def test_confirmation_retires_previous_panel(self):
+        await self.button("Ban / Unban").callback(self.interaction)
+        self.assertTrue(self.panel.is_finished())
+        self.assertIsInstance(self.interaction.response.edit_message.await_args.kwargs["view"], ActionConfirm)
+
+    async def test_invalid_signed_sqlite_id_rejected(self):
+        cog = DeveloperCog(self.bot)
+        await cog.developer.callback(cog, self.interaction, str(2**63))
+        self.bot.store.get_usage.assert_not_awaited()
+        self.assertIn("valid numeric", self.interaction.response.send_message.await_args.args[0])
 
 
 class DeveloperEnforcementTests(unittest.IsolatedAsyncioTestCase):
