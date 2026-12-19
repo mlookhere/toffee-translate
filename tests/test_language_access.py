@@ -1,12 +1,13 @@
 import asyncio
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import discord
 
 from translator_bot.cogs.translation import TranslationCog
 from translator_bot.cogs.admin import AdminCog
+from translator_bot.cogs.developer import update_control
 from translator_bot.room_access import access_choice, language_access_options, set_language_access
 
 
@@ -199,3 +200,44 @@ class LanguageAccessTests(unittest.IsolatedAsyncioTestCase):
                        self.bot.store.save_guild,
                        self.bot.store.revoke_room_language_role):
             method.assert_awaited_once()
+
+    async def test_developer_pause_waits_for_role_mutation_then_blocks_queued_admin(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def add_role(*args, **kwargs):
+            started.set()
+            await release.wait()
+
+        self.user.add_roles.side_effect = add_role
+        self.user.guild_permissions = discord.Permissions(manage_guild=True)
+        self.bot.guild_controls = {}
+        self.bot.guild_access_allowed = lambda guild_id: guild_id not in self.bot.guild_controls
+        self.bot.store.local = SimpleNamespace(set_developer_control_sync=Mock())
+        self.bot.store.remove_translation_room_channel = AsyncMock(return_value="removed")
+        role_task = asyncio.create_task(self.change())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        pause_task = asyncio.create_task(update_control(self.bot, 100, "paused", 99))
+        await asyncio.sleep(0)
+        admin_task = asyncio.create_task(AdminCog.mirror_remove.callback(
+            AdminCog(self.bot), self.interaction, self.channels[2]))
+        try:
+            await asyncio.sleep(0)
+            self.bot.store.local.set_developer_control_sync.assert_not_called()
+            self.bot.store.remove_translation_room_channel.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.gather(role_task, pause_task, admin_task)
+        self.assertEqual(self.bot.guild_controls, {100: "paused"})
+        self.bot.store.local.set_developer_control_sync.assert_called_once_with(100, "paused", 99, "")
+        self.bot.store.remove_translation_room_channel.assert_not_awaited()
+        self.assertIn("unavailable", self.interaction.edit_original_response.await_args.kwargs["content"])
+        with self.assertRaises(ValueError):
+            await self.change()
+
+    async def test_stale_pause_action_cannot_override_new_ban(self):
+        self.bot.guild_controls = {100: "banned"}
+        self.bot.store.local = SimpleNamespace(set_developer_control_sync=Mock())
+        self.assertFalse(await update_control(self.bot, 100, "paused", 99, expected_status="active"))
+        self.bot.store.local.set_developer_control_sync.assert_not_called()
+        self.assertEqual(self.bot.guild_controls[100], "banned")

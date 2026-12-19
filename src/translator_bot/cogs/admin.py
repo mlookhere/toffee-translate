@@ -791,6 +791,9 @@ class AdminCog(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
         lock = _setup_locks.setdefault(interaction.guild_id, asyncio.Lock())
         async with lock:
+            if not self.bot.guild_access_allowed(interaction.guild_id):
+                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+                return
             changed = await self.bot.store.revoke_room_language_role(interaction.guild_id, channel.id)
         message = ("Self-service access disabled. Existing role memberships and permissions are unchanged."
                    if changed else "No self-service access is configured for that channel. Pending authorization previews were invalidated.")
@@ -839,6 +842,9 @@ class AdminCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            if not self.bot.guild_access_allowed(interaction.guild_id):
+                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+                return
             result = await self.bot.store.remove_translation_room_channel(interaction.guild_id, channel.id)
         if result == "primary":
             await interaction.edit_original_response(content="That is the primary channel. Use `/mirror delete-room` if you want to remove the whole room.")
@@ -854,6 +860,9 @@ class AdminCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            if not self.bot.guild_access_allowed(interaction.guild_id):
+                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+                return
             deleted = await self.bot.store.delete_translation_room_for_channel(interaction.guild_id, channel.id)
         await interaction.edit_original_response(content="Translation room deleted." if deleted else "That channel is not part of a translation room.")
 
@@ -869,6 +878,9 @@ class AdminCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            if not self.bot.guild_access_allowed(interaction.guild_id):
+                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+                return
             changed = await self.bot.store.set_translation_room_channel_language(interaction.guild_id, channel.id, target_code)
         await interaction.edit_original_response(content=(
             f"{channel.mention} now receives room messages in **{language_name(target_code)}**."
@@ -993,6 +1005,9 @@ class AdminCog(commands.Cog):
         )
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with _setup_locks.setdefault(interaction.guild_id, asyncio.Lock()):
+            if not self.bot.guild_access_allowed(interaction.guild_id):
+                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+                return
             await self.bot.store.save_guild(value)
         await interaction.edit_original_response(content=f"Server translation is **{'enabled' if enabled else 'disabled'}**. Default target: **{language_name(code)}**. Flag-reaction translation: **{'on' if reaction_translation else 'off'}**.")
 
