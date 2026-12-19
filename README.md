@@ -275,3 +275,7 @@ Run `/developer` from an account listed in `OWNER_IDS` (your Discord account ID)
 **Remove bot** leaves a server but permits reinviting; **Ban** saves a durable block and leaves the server, and any future join is automatically rejected. **Pause** disables translation/service in the server without leaving it. Removing or banning does not erase saved channel configuration, message links or prior usage data. The bot can only leave servers where its bot account is installed; it cannot remove a separate user-installed Discord application integration.
 
 The panel is a private Discord interaction, not a separately hosted website. You do not need a new database or environment variable: `OWNER_IDS` already exists; setting it explicitly is recommended. The bot must be running to access the panel.
+
+### Guided room setup (PR #16, unreleased)
+
+Use `/setup` with `primary` and `primary_language`, then up to three existing destination/target pairs. Optionally set `create_language` to create one additional language channel after the private preview is confirmed. Creation requires Manage Channels for both the requester and bot and a primary with category-synced or default access. New channels use deterministic `toffee-<language>-<primary-id>` names, the primary category and age restriction; no existing permissions are edited. If creation succeeds but linking fails, explicitly select the resulting channel on retry. Existing installations need no re-linking. Review all channel audiences before confirming.

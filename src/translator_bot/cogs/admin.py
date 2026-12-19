@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
+from dataclasses import dataclass
+from weakref import WeakValueDictionary
 
 import discord
 from discord import app_commands
@@ -333,7 +336,7 @@ class MirrorLanguagePageView(_MirrorPickerBaseView):
         self.add_item(MirrorLanguagePageSelect(self, languages))
 
 
-def _setup_destinations(primary_id, pairs):
+def _setup_destinations(primary_id, pairs, *, allow_empty=False):
     destinations = []
     seen = {primary_id}
     for channel, language in pairs:
@@ -346,12 +349,12 @@ def _setup_destinations(primary_id, pairs):
             raise ValueError("Choose distinct channels.")
         seen.add(channel.id)
         destinations.append((channel.id, code))
-    if not destinations:
+    if not destinations and not allow_empty:
         raise ValueError("Choose at least one destination channel.")
     return destinations
 
 
-async def _setup_preview(bot, interaction, primary_id, primary_language, destinations):
+async def _setup_preview(bot, interaction, primary_id, primary_language, destinations, *, resolved=None):
     guild = interaction.guild
     if guild is None or not _member_can_manage_guild(interaction):
         raise ValueError("You need Manage Server to configure translation rooms.")
@@ -378,7 +381,7 @@ async def _setup_preview(bot, interaction, primary_id, primary_language, destina
     proposed = {**current, primary_id: primary_language, **dict(destinations)}
     channels = {}
     for channel_id in proposed:
-        channel = guild.get_channel(channel_id)
+        channel = guild.get_channel(channel_id) if resolved is None else resolved.get(channel_id)
         if not isinstance(channel, discord.TextChannel):
             raise ValueError("A selected or existing room channel is no longer available.")
         if not channel.permissions_for(interaction.user).view_channel:
@@ -399,8 +402,67 @@ async def _setup_preview(bot, interaction, primary_id, primary_language, destina
     return snapshot, preview, channels
 
 
+@dataclass(frozen=True, slots=True)
+class SetupChannelCreation:
+    name: str
+    language: str
+    category_id: int | None
+    overwrites: tuple
+    nsfw: bool
+    existing_id: int | None = None
+
+
+_setup_locks = WeakValueDictionary()
+
+
+def _overwrite_signature(channel):
+    return tuple(sorted((target.id, *(value.value for value in overwrite.pair()))
+                        for target, overwrite in channel.overwrites.items()))
+
+
+def _creation_context(interaction, primary, channels):
+    guild = interaction.guild
+    if not isinstance(primary, discord.TextChannel):
+        raise ValueError("The primary channel is no longer available.")
+    category = channels.get(primary.category_id) if primary.category_id else None
+    if primary.category_id and not isinstance(category, discord.CategoryChannel):
+        raise ValueError("The primary category is unavailable.")
+    signature = _overwrite_signature(primary)
+    # Inherit only known matching access rules. Do not copy or edit overwrites.
+    if signature != (_overwrite_signature(category) if category else ()):
+        raise ValueError("Automatic creation requires a primary channel with category-synced or default access. Select an existing channel instead.")
+    if guild.me is None:
+        raise ValueError("I could not resolve my server member permissions.")
+    for member in (interaction.user, guild.me):
+        perms = category.permissions_for(member) if category else member.guild_permissions
+        if not perms.manage_channels or not primary.permissions_for(member).manage_channels:
+            raise ValueError("You and the bot need Manage Channels to create language channels.")
+    return category, signature
+
+
+def _creation_plan(interaction, primary_id, language, snapshot, channels):
+    primary = channels.get(primary_id)
+    if not isinstance(primary, discord.TextChannel):
+        raise ValueError("The primary channel is no longer available.")
+    name = f"toffee-{language}-{primary_id}"
+    matches = [channel for channel in channels.values()
+               if channel.name == name and channel.category_id == primary.category_id]
+    if matches:
+        linked = {channel_id for channel_id, code, is_primary, enabled in snapshot[3]
+                  if code == language and enabled and not is_primary}
+        if len(matches) != 1 or not isinstance(matches[0], discord.TextChannel) or matches[0].id not in linked:
+            raise ValueError(f"#{name} already exists. Select the channel explicitly instead of creating it again.")
+        return SetupChannelCreation(name, language, primary.category_id, (), primary.nsfw, matches[0].id)
+    category, signature = _creation_context(interaction, primary, channels)
+    return SetupChannelCreation(name, language, category.id if category else None, signature, primary.nsfw)
+
+
+async def _fresh_setup_channels(guild):
+    return {channel.id: channel for channel in await guild.fetch_channels()}
+
+
 class GuidedSetupView(discord.ui.View):
-    def __init__(self, bot, interaction, primary_id, primary_language, destinations, snapshot):
+    def __init__(self, bot, interaction, primary_id, primary_language, destinations, snapshot, *, creation=None):
         super().__init__(timeout=180)
         self.bot = bot
         self.requester_id = interaction.user.id
@@ -409,6 +471,7 @@ class GuidedSetupView(discord.ui.View):
         self.primary_language = primary_language
         self.destinations = destinations
         self.snapshot = snapshot
+        self.creation = creation
         self.finished = False
 
     async def interaction_check(self, interaction):
@@ -426,29 +489,83 @@ class GuidedSetupView(discord.ui.View):
             return
         self.finished = True
         await interaction.response.defer()
+        created = None
+        attempted_creation = False
         try:
-            snapshot, _, channels = await _setup_preview(
-                self.bot, interaction, self.primary_id, self.primary_language, self.destinations
-            )
-            if snapshot != self.snapshot:
-                raise ValueError("The room changed after preview. Run /setup again.")
-            for channel_id in (self.primary_id, *(item[0] for item in self.destinations)):
-                await self.bot.bridge_webhooks.ensure_with_retry(channels[channel_id])
-            snapshot, _, _ = await _setup_preview(
-                self.bot, interaction, self.primary_id, self.primary_language, self.destinations
-            )
-            if snapshot != self.snapshot:
-                raise ValueError("The room changed after preview. Run /setup again.")
-            await self.bot.store.link_translation_channels(
-                self.guild_id, self.primary_id, self.destinations,
-                self.requester_id, self.primary_language, expected_snapshot=self.snapshot,
-            )
-            result = "Translation room configured. Existing unselected channels and permissions were preserved."
+            lock = _setup_locks.setdefault(self.guild_id, asyncio.Lock())
+            async with lock:
+                destinations = list(self.destinations)
+                resolved = await _fresh_setup_channels(interaction.guild) if self.creation else None
+                snapshot, _, channels = await _setup_preview(
+                    self.bot, interaction, self.primary_id, self.primary_language, destinations, resolved=resolved,
+                )
+                if snapshot != self.snapshot:
+                    raise ValueError("The room changed after preview. Run /setup again.")
+                if self.creation:
+                    plan = _creation_plan(interaction, self.primary_id, self.creation.language, snapshot, resolved)
+                    if plan != self.creation:
+                        raise ValueError("The channel creation plan changed. Run /setup again.")
+                    channel_id = plan.existing_id
+                    if channel_id is None:
+                        attempted_creation = True
+                        created = await interaction.guild.create_text_channel(
+                            plan.name, category=resolved.get(plan.category_id), nsfw=plan.nsfw,
+                            reason="ToffeeTranslate guided setup confirmed",
+                        )
+                        channel_id = created.id
+                        resolved = await _fresh_setup_channels(interaction.guild)
+                        primary = resolved.get(self.primary_id)
+                        _, signature = _creation_context(interaction, primary, resolved)
+                        new_channel = resolved.get(channel_id)
+                        if (not isinstance(new_channel, discord.TextChannel)
+                                or primary.category_id != plan.category_id or primary.nsfw != plan.nsfw
+                                or signature != plan.overwrites or new_channel.category_id != plan.category_id
+                                or _overwrite_signature(new_channel) != plan.overwrites
+                                or new_channel.nsfw != plan.nsfw or new_channel.name != plan.name):
+                            raise ValueError("Channel access changed during creation. No new links were saved.")
+                    if channel_id in dict(destinations) and dict(destinations)[channel_id] != plan.language:
+                        raise ValueError("The selected channel has a conflicting language.")
+                    if channel_id not in dict(destinations):
+                        destinations.append((channel_id, plan.language))
+                    snapshot, _, channels = await _setup_preview(
+                        self.bot, interaction, self.primary_id, self.primary_language, destinations, resolved=resolved,
+                    )
+                    if snapshot != self.snapshot:
+                        raise ValueError("The room changed after preview. Run /setup again.")
+                for channel_id in (self.primary_id, *(item[0] for item in destinations)):
+                    await self.bot.bridge_webhooks.ensure_with_retry(channels[channel_id])
+                resolved = await _fresh_setup_channels(interaction.guild) if self.creation else None
+                snapshot, _, _ = await _setup_preview(
+                    self.bot, interaction, self.primary_id, self.primary_language, destinations, resolved=resolved,
+                )
+                if snapshot != self.snapshot:
+                    raise ValueError("The room changed after preview. Run /setup again.")
+                if created:
+                    primary = resolved.get(self.primary_id)
+                    _, signature = _creation_context(interaction, primary, resolved)
+                    new_channel = resolved.get(created.id)
+                    if (primary.category_id != self.creation.category_id or primary.nsfw != self.creation.nsfw
+                            or signature != self.creation.overwrites
+                            or new_channel.category_id != self.creation.category_id
+                            or _overwrite_signature(new_channel) != signature
+                            or new_channel.nsfw != self.creation.nsfw):
+                        raise ValueError("Channel access changed during setup. No new links were saved.")
+                await self.bot.store.link_translation_channels(
+                    self.guild_id, self.primary_id, destinations,
+                    self.requester_id, self.primary_language, expected_snapshot=self.snapshot,
+                )
+                result = "Translation room configured. Existing unselected channels and permissions were preserved."
+                if created:
+                    result += f" Created <#{created.id}>."
         except ValueError as exc:
             result = str(exc)
+            if attempted_creation:
+                result += " A new channel may remain; inspect it and select it explicitly when retrying."
         except (discord.HTTPException, RuntimeError, sqlite3.Error):
             log.exception("Guided room setup failed for guild %s", self.guild_id)
             result = "Setup could not finish. Check the current room using /mirror list before retrying."
+            if attempted_creation:
+                result += " A new channel may remain; inspect it and select it explicitly when retrying."
         finally:
             self.stop()
         await interaction.edit_original_response(content=result, view=None)
@@ -532,12 +649,15 @@ class AdminCog(commands.Cog):
     @app_commands.guild_only()
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.autocomplete(primary_language=language_autocomplete, target=language_autocomplete,
-                               target2=language_autocomplete, target3=language_autocomplete)
+                               target2=language_autocomplete, target3=language_autocomplete,
+                               create_language=language_autocomplete)
+    @app_commands.describe(create_language="Optionally create one language channel alongside the primary")
     async def guided_setup(
         self, interaction: discord.Interaction, primary: discord.TextChannel,
-        primary_language: str, destination: discord.TextChannel, target: str,
+        primary_language: str, destination: discord.TextChannel | None = None, target: str | None = None,
         destination2: discord.TextChannel | None = None, target2: str | None = None,
         destination3: discord.TextChannel | None = None, target3: str | None = None,
+        create_language: str | None = None,
     ) -> None:
         if not await self._require_manage_guild(interaction):
             return
@@ -546,14 +666,34 @@ class AdminCog(commands.Cog):
             code = supported_language(primary_language)
             if not code:
                 raise ValueError("Choose a valid primary language.")
+            new_code = supported_language(create_language) if create_language else None
+            if create_language is not None and not new_code:
+                raise ValueError("Choose a valid language for the new channel.")
             destinations = _setup_destinations(primary.id, (
                 (destination, target), (destination2, target2), (destination3, target3),
-            ))
-            snapshot, preview, _ = await _setup_preview(self.bot, interaction, primary.id, code, destinations)
+            ), allow_empty=bool(new_code))
+            resolved = await _fresh_setup_channels(interaction.guild) if new_code else None
+            snapshot, preview, _ = await _setup_preview(
+                self.bot, interaction, primary.id, code, destinations, resolved=resolved,
+            )
+            creation = _creation_plan(interaction, primary.id, new_code, snapshot, resolved) if new_code else None
+            if creation:
+                if creation.existing_id is not None:
+                    if creation.existing_id in dict(destinations) and dict(destinations)[creation.existing_id] != new_code:
+                        raise ValueError("The selected channel has a conflicting language.")
+                    preview += f"\nReuse existing <#{creation.existing_id}>."
+                else:
+                    location = f"<#{creation.category_id}>" if creation.category_id else "no category"
+                    preview += f"\nCreate #{creation.name} — {language_name(new_code)} ({location}, inherited/default access)."
+                if len(preview) > 1900:
+                    raise ValueError("The room is too large to preview safely with this setup command.")
         except ValueError as exc:
             await interaction.edit_original_response(content=str(exc))
             return
-        view = GuidedSetupView(self.bot, interaction, primary.id, code, destinations, snapshot)
+        except discord.HTTPException:
+            await interaction.edit_original_response(content="Could not inspect the server channels. Run /setup again.")
+            return
+        view = GuidedSetupView(self.bot, interaction, primary.id, code, destinations, snapshot, creation=creation)
         await interaction.edit_original_response(content=preview, view=view)
 
     @mirror.command(name="add", description="Link a channel into a bidirectional translated room")

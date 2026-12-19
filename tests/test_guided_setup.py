@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
-from translator_bot.cogs.admin import AdminCog, GuidedSetupView, _setup_destinations, _setup_preview
+from translator_bot.cogs.admin import AdminCog, GuidedSetupView, _creation_plan, _setup_destinations, _setup_preview
 from translator_bot.db import TranslationRoom, TranslationRoomChannel
 
 
@@ -45,7 +45,7 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command.name, "setup")
         self.assertTrue(command.guild_only)
         self.assertTrue(command.default_permissions.manage_guild)
-        self.assertEqual(len(command.parameters), 8)
+        self.assertEqual(len(command.parameters), 9)
 
     def test_pairs_require_both_fields_and_distinct_channels(self):
         for pairs in ([(self.channels[2], None)], [(None, "ko")],
@@ -139,3 +139,105 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         self.bot.store.link_translation_channels.side_effect = ValueError("The room changed after preview. Run /setup again.")
         await view.confirm.callback(self.interaction)
         self.assertIn("changed after preview", self.interaction.edit_original_response.await_args.kwargs["content"])
+
+    def enable_creation(self):
+        guild = self.interaction.guild
+        self.member = SimpleNamespace(guild_permissions=discord.Permissions.all())
+        guild.me = self.member
+        self.user.guild_permissions = discord.Permissions(manage_guild=True, manage_channels=True)
+        for channel in self.channels.values():
+            channel.name = f"channel-{channel.id}"
+            channel.category_id = None
+            channel.overwrites = {}
+            channel.nsfw = False
+        guild.fetch_channels = AsyncMock(side_effect=lambda: list(self.channels.values()))
+
+        async def create(name, **kwargs):
+            channel = MagicMock(spec=discord.TextChannel)
+            channel.id = 4
+            channel.name = name
+            channel.category_id = None
+            channel.overwrites = {}
+            channel.nsfw = kwargs["nsfw"]
+            channel.permissions_for.return_value = discord.Permissions.all()
+            self.channels[4] = channel
+            return channel
+
+        guild.create_text_channel = AsyncMock(side_effect=create)
+        return guild
+
+    async def creation_view(self):
+        snapshot, _, _ = await _setup_preview(self.bot, self.interaction, 1, "en", [])
+        plan = _creation_plan(self.interaction, 1, "ko", snapshot, self.channels)
+        return GuidedSetupView(self.bot, self.interaction, 1, "en", [], snapshot, creation=plan)
+
+    async def test_creation_only_after_confirmation_and_uses_atomic_link(self):
+        guild = self.enable_creation()
+        view = await self.creation_view()
+        guild.create_text_channel.assert_not_awaited()
+        await view.confirm.callback(self.interaction)
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_awaited_once_with(
+            "toffee-ko-1", category=None, nsfw=False, reason="ToffeeTranslate guided setup confirmed",
+        )
+        self.bot.store.link_translation_channels.assert_awaited_once_with(
+            100, 1, [(4, "ko")], 10, "en", expected_snapshot=view.snapshot,
+        )
+
+    async def test_creation_cancel_does_not_create(self):
+        guild = self.enable_creation()
+        view = await self.creation_view()
+        await view.cancel.callback(self.interaction)
+        guild.create_text_channel.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_creation_permission_removed_after_preview(self):
+        guild = self.enable_creation()
+        view = await self.creation_view()
+        self.user.guild_permissions = discord.Permissions(manage_guild=True)
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_creation_rejects_custom_primary_overwrites(self):
+        self.enable_creation()
+        self.channels[1].overwrites = {SimpleNamespaceRole(): discord.PermissionOverwrite(view_channel=False)}
+        with self.assertRaisesRegex(ValueError, "category-synced"):
+            await self.creation_view()
+
+    async def test_creation_name_collision_never_adopts_unlinked_channel(self):
+        guild = self.enable_creation()
+        view = await self.creation_view()
+        self.channels[2].name = view.creation.name
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_creation_reuses_already_linked_channel(self):
+        guild = self.enable_creation()
+        self.channels[2].name = "toffee-ko-1"
+        self.bot.store.list_translation_rooms.return_value = [
+            (TranslationRoom(5, 100, 1), [TranslationRoomChannel(5, 100, 1, "en", True),
+                                         TranslationRoomChannel(5, 100, 2, "ko")])
+        ]
+        view = await self.creation_view()
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_awaited_once_with(
+            100, 1, [(2, "ko")], 10, "en", expected_snapshot=view.snapshot,
+        )
+
+    async def test_creation_partial_failure_preserves_channel_but_no_room_link(self):
+        guild = self.enable_creation()
+        view = await self.creation_view()
+        self.bot.bridge_webhooks.ensure_with_retry.side_effect = RuntimeError("failed")
+        with patch("translator_bot.cogs.admin.log"):
+            await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_awaited_once()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+        self.channels[4].delete.assert_not_called()
+        self.assertIn("new channel may remain", self.interaction.edit_original_response.await_args.kwargs["content"])
+
+
+class SimpleNamespaceRole:
+    id = 500

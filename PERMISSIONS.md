@@ -38,14 +38,14 @@ The new Manage Messages grant is pending until PR #11 is merged and deployed. Ex
 
 If deletion fails because a permission is missing, restore the grant; the bot retries automatically while connected. Pending group deletions remain in SQLite until all members are confirmed deleted. No additional permission beyond the ledger is needed for recovery.
 
-## Planned optional setup grants (issue #13; not required or implemented yet)
+## Optional setup grants (issue #13; PR #16, unreleased)
 
 | Permission | Only needed for |
 | --- | --- |
-| Manage Channels | Automatic language-channel creation |
-| Manage Roles | Optional language-role assignment and channel permission overwrites |
+| Manage Channels | Optional automatic language-channel creation; both requester and bot need effective access in the primary channel and category (or guild for uncategorized channels) |
+| Manage Roles | Planned optional language-role assignment and channel permission overwrites (not yet implemented) |
 
-Existing-channel setup must continue to work without these grants. Explicitly preview and confirm any access changes; never require Administrator or modify unrelated roles. Check the role hierarchy and effective channel overrides. 
+Existing-channel setup works without these grants. Automatic creation uses the primary category's inherited access or uncategorized default access, and refuses custom primary overwrites. No existing role/channel access rules are edited. A failed setup can leave a new unlinked channel; explicitly select it on retry.  Explicitly preview and confirm any access changes; never require Administrator or modify unrelated roles. Check the role hierarchy and effective channel overrides. 
 
 Pending source edits also retry on a fresh or resumed Discord session. Recovery fetches the latest original using Read Message History and reuses the existing mapped messages. No new permissions are needed.
 
