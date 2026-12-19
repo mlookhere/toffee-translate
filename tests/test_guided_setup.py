@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
-from translator_bot.cogs.admin import AdminCog, GuidedSetupView, _creation_plan, _setup_destinations, _setup_preview
+from translator_bot.cogs.admin import AdminCog, GuidedSetupView, _creation_plan, _fresh_setup_access, _setup_destinations, _setup_preview
 from translator_bot.db import TranslationRoom, TranslationRoomChannel
 
 
@@ -28,6 +28,10 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
             self.channels[channel_id] = channel
         guild = SimpleNamespace(id=100, me=self.member, get_channel=self.channels.get,
                                 fetch_channels=AsyncMock(side_effect=lambda: list(self.channels.values())))
+        self.bot.user = SimpleNamespace(id=11)
+        self.bot.fetch_guild = AsyncMock(return_value=guild)
+        guild.fetch_member = AsyncMock(side_effect=lambda member_id: self.user if member_id == 10 else guild.me)
+        guild.roles = []
         self.interaction = SimpleNamespace(
             guild=guild, guild_id=100, user=self.user,
             response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
@@ -35,7 +39,8 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def preview(self):
-        return await _setup_preview(self.bot, self.interaction, 1, "en", [(2, "ko")])
+        access = await _fresh_setup_access(self.bot, self.interaction)
+        return await _setup_preview(self.bot, access, 1, "en", [(2, "ko")], resolved=self.channels)
 
     async def view(self):
         snapshot, _, _ = await self.preview()
@@ -94,6 +99,42 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
             100, 1, [(2, "ko")], 10, "en", expected_snapshot=view.snapshot,
         )
         self.assertEqual(self.bot.bridge_webhooks.ensure_with_retry.await_count, 2)
+
+    async def test_confirmation_rejects_forged_requester_before_rest(self):
+        view = await self.view()
+        self.bot.fetch_guild.reset_mock()
+        self.user.id = 20
+        await view.confirm.callback(self.interaction)
+        self.bot.fetch_guild.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_fresh_revoked_admin_rejected_before_webhooks(self):
+        view = await self.view()
+        self.interaction.guild.fetch_member.side_effect = lambda member_id: (
+            SimpleNamespace(guild_permissions=discord.Permissions.none()) if member_id == 10 else self.member)
+        await view.confirm.callback(self.interaction)
+        self.bot.bridge_webhooks.ensure_with_retry.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_fresh_admin_revoked_during_webhook_preparation(self):
+        view = await self.view()
+        async def revoke(channel):
+            self.interaction.guild.fetch_member.side_effect = lambda member_id: (
+                SimpleNamespace(guild_permissions=discord.Permissions.none()) if member_id == 10 else self.member)
+        self.bot.bridge_webhooks.ensure_with_retry.side_effect = revoke
+        await view.confirm.callback(self.interaction)
+        self.assertEqual(self.bot.bridge_webhooks.ensure_with_retry.await_count, 2)
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_fresh_bot_permission_loss_rejected(self):
+        view = await self.view()
+        fresh_member = object()
+        self.interaction.guild.fetch_member.side_effect = lambda member_id: self.user if member_id == 10 else fresh_member
+        self.channels[2].permissions_for.side_effect = lambda member: (
+            discord.Permissions.none() if member is fresh_member else discord.Permissions.all())
+        await view.confirm.callback(self.interaction)
+        self.bot.bridge_webhooks.ensure_with_retry.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
 
     async def test_changed_permissions_after_preview_block_commit(self):
         view = await self.view()
@@ -185,8 +226,9 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         return guild
 
     async def creation_view(self):
-        snapshot, _, _ = await _setup_preview(self.bot, self.interaction, 1, "en", [])
-        plan = _creation_plan(self.interaction, 1, "ko", snapshot, self.channels)
+        access = await _fresh_setup_access(self.bot, self.interaction)
+        snapshot, _, _ = await _setup_preview(self.bot, access, 1, "en", [], resolved=self.channels)
+        plan = _creation_plan(access, 1, "ko", snapshot, self.channels)
         return GuidedSetupView(self.bot, self.interaction, 1, "en", [], snapshot, creation=plan)
 
     async def test_creation_only_after_confirmation_and_uses_atomic_link(self):
@@ -277,12 +319,13 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         member.top_role = MagicMock()
         member.top_role.__gt__.return_value = True
         guild.me = member
-        guild.fetch_roles = AsyncMock(return_value=[default, role])
+        guild.roles = [default, role]
         return guild, role
 
     async def role_creation_view(self, role):
-        snapshot, _, _ = await _setup_preview(self.bot, self.interaction, 1, "en", [])
-        plan = _creation_plan(self.interaction, 1, "ko", snapshot, self.channels, role=role)
+        access = await _fresh_setup_access(self.bot, self.interaction)
+        snapshot, _, _ = await _setup_preview(self.bot, access, 1, "en", [], resolved=self.channels)
+        plan = _creation_plan(access, 1, "ko", snapshot, self.channels, role=role)
         return GuidedSetupView(self.bot, self.interaction, 1, "en", [], snapshot, creation=plan)
 
     async def test_role_creation_uses_only_explicit_visibility_overwrites(self):
@@ -329,7 +372,7 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
     async def test_role_deleted_or_changed_before_confirmation(self):
         guild, role = self.enable_role_creation()
         view = await self.role_creation_view(role)
-        guild.fetch_roles.return_value = []
+        guild.roles = []
         await view.confirm.callback(self.interaction)
         guild.create_text_channel.assert_not_awaited()
         self.bot.store.link_translation_channels.assert_not_awaited()
@@ -361,6 +404,30 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
             100, 1, [(4, "ko")], 10, "en", expected_snapshot=view.snapshot, self_service_role=(4, 50), expected_access_revision=0,
         )
         guild.create_text_channel.assert_awaited_once()
+
+    async def test_reused_self_service_channel_not_confused_with_last_destination(self):
+        guild, role = self.enable_role_creation()
+        channel = self.channels[2]
+        channel.name = "toffee-ko-1"
+        channel.overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            role: discord.PermissionOverwrite(view_channel=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True),
+        }
+        self.bot.store.list_translation_rooms.return_value = [
+            (TranslationRoom(5, 100, 1), [TranslationRoomChannel(5, 100, 1, "en", True),
+                                         TranslationRoomChannel(5, 100, 2, "ko")])
+        ]
+        view = await self.role_creation_view(role)
+        view.destinations = [(2, "ko"), (3, "es")]
+        view.self_service = True
+        view.access_revision = 0
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_awaited_once_with(
+            100, 1, [(2, "ko"), (3, "es")], 10, "en", expected_snapshot=view.snapshot,
+            self_service_role=(2, 50), expected_access_revision=0,
+        )
 
     async def test_self_service_role_used_elsewhere_blocks_creation(self):
         guild, role = self.enable_role_creation()

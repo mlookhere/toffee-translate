@@ -75,6 +75,28 @@ class ServiceBoundaryTests(ServiceBoundaryFixture):
         self.bot.store.delete_channel_rule.assert_not_awaited()
         self.assertIn("unavailable", self.interaction.edit_original_response.await_args.kwargs["content"])
 
+    async def test_queued_admin_write_rechecks_revoked_manage_server(self):
+        self.bot.fetch_guild = AsyncMock(return_value=self.guild)
+        self.guild.fetch_member = AsyncMock(return_value=SimpleNamespace(guild_permissions=discord.Permissions.none()))
+        self.bot.store.save_guild = AsyncMock()
+        admin = AdminCog(self.bot)
+        await admin.guildconfig_set.callback(admin, self.interaction, "en", False)
+        self.bot.store.save_guild.assert_not_awaited()
+        self.assertIn("Manage Server", self.interaction.edit_original_response.await_args.kwargs["content"])
+
+    async def test_hidden_channel_cannot_be_mutated(self):
+        self.bot.fetch_guild = AsyncMock(return_value=self.guild)
+        self.guild.fetch_member = AsyncMock(return_value=self.user)
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = 10
+        channel.permissions_for.return_value = discord.Permissions.none()
+        self.guild.fetch_channels = AsyncMock(return_value=[channel])
+        self.bot.store.remove_translation_room_channel = AsyncMock()
+        admin = AdminCog(self.bot)
+        await admin.mirror_remove.callback(admin, self.interaction, channel)
+        self.bot.store.remove_translation_room_channel.assert_not_awaited()
+        self.assertIn("view the selected channel", self.interaction.edit_original_response.await_args.kwargs["content"])
+
     async def test_customer_cannot_access_global_operator_diagnostics(self):
         self.bot.developer_authorized = AsyncMock(return_value=False)
         admin = AdminCog(self.bot)
