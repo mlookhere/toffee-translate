@@ -46,6 +46,8 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
 }
 
 $Py = Join-Path $Root ".venv\Scripts\python.exe"
+& $Py -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) and sys.maxsize > 2**32 and sys.prefix != sys.base_prefix else 2)"
+if ($LASTEXITCODE -ne 0) { throw "Existing .venv is not a valid Python 3.12 x64 virtual environment. Recreate it before installing." }
 & $Py -m pip install --upgrade pip setuptools wheel
 if ($LASTEXITCODE -ne 0) { throw "Failed to update pip/setuptools/wheel." }
 
@@ -56,6 +58,8 @@ if ($LASTEXITCODE -ne 0) { throw "CPU-only PyTorch installation failed." }
 
 & $Py -m pip install -e .
 if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
+& $Py -m pip check
+if ($LASTEXITCODE -ne 0) { throw "Installed dependency versions are inconsistent." }
 
 New-Item -ItemType Directory -Force -Path "data", "data\argos-packages", "data\m2m100", "data\fastmt", "data\qwen", "tools", "tools\koboldcpp", "logs" | Out-Null
 if (-not (Test-Path ".env")) {

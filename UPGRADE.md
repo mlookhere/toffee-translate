@@ -13,9 +13,15 @@ This procedure is for the service operator, not Discord customers. Do not deploy
 ## Stop and snapshot
 
 1. Schedule an operator maintenance window. Disable the existing DiscordTranslatorBot scheduled task, stop it, and stop any manually launched bot or model process belonging to that installation. Confirm no old process remains; never run two bots against the same token.
-2. Preserve the old installation, .env, runtime files and database untouched. Copy the .env and data directory to the candidate, including any SQLite WAL/SHM files if present. All writers must be stopped before copying. For configured external paths, make independent copies and update candidate paths explicitly.
+2. Preserve the old installation, .env, runtime files and database untouched. Copy .env without changing its contents. Use the verified snapshot utility for the database, not a raw copy of its main file. All writers must be stopped before cutover. For configured external paths, make independent copies and update candidate paths explicitly.
 3. Retain the old models and runtimes; copy required model files to the candidate or use known read-only models. Do not blindly copy executables from an untrusted location.
-4. Run SQLite integrity_check against the copied database using the candidate Python interpreter. Expect exactly ok. If the copy fails, do not start the candidate.
+4. From the candidate directory, run the following with the actual old database path and an unused destination (default relative paths shown). The tool uses SQLite backup, includes committed WAL data, checks integrity and foreign keys and refuses existing files. If it fails, do not start the candidate.
+
+   ```powershell
+   .\.venv\Scripts\python.exe .\scripts\backup_state.py 'C:\dctrans\old\data\translator_bot.sqlite3' '.\data\translator_bot.sqlite3'
+   ```
+
+   To test restoration, run the same command with the verified snapshot as source and a new private destination. Never overwrite a live database.
 5. Run self-check, FastMT smoke test, and applicable Qwen/cloud checks. Check the deployment checklist for required bilingual review and 1/3/8-target latency evidence. These may incur provider charges.
 
 ## Validate and activate
