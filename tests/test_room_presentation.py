@@ -20,6 +20,12 @@ class RoomPresentationTests(unittest.TestCase):
         self.assertEqual(reply_excerpt(description), "번역된 메시지")
         self.assertEqual(room_body(description), "번역된 메시지")
 
+    def test_neutral_reply_header_is_removable_and_does_not_link_elsewhere(self):
+        preview = ReplyPreview("friend [name]", None, "…")
+        text = room_description("답장", preview)
+        self.assertNotIn("https://", text)
+        self.assertEqual(room_body(text), "답장")
+
     def test_only_first_chunk_gets_reply_header_and_stays_under_limit(self):
         reply = ReplyPreview("nippytime", "https://discord.com/channels/1/2/3", "Hello there")
         chunks = room_chunks("Hello " * 700, reply, 1950)
@@ -69,7 +75,7 @@ class RoomPresentationTests(unittest.TestCase):
         self.assertEqual(attachment_fallback("photo.PNG", "https://cdn.example/photo.png"), "https://cdn.example/photo.png")
         self.assertEqual(attachment_fallback("clip.mp4", "https://cdn.example/clip.mp4"), "https://cdn.example/clip.mp4")
         self.assertEqual(attachment_fallback("private.png", "https://cdn.example/private.png", spoiler=True),
-                         "📎 [private.png](https://cdn.example/private.png)")
+                         "||📎 [private.png](<https://cdn.example/private.png>)||")
         self.assertEqual(attachment_fallback("document.pdf", "https://cdn.example/doc.pdf"),
                          "📎 [document.pdf](https://cdn.example/doc.pdf)")
 

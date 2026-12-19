@@ -56,3 +56,7 @@ Historical webhook recovery uses existing Manage Webhooks, Read Message History 
 M2 durable delivery uses existing Read Message History to retrieve original messages after restart, Manage Webhooks and existing delivery permissions. No additional grants are required. Uncertain sends are automatically reconciled or retired without blind reposting.
 
 M2 delivery recovery is autonomous; no administrator commands or user intervention are required for routine failures. No extra bot grants or scopes are introduced. Genuine missing Discord permissions cannot be granted by the bot itself; initial installation and explicitly chosen configuration remain server-owner decisions. Optional notifications or advanced controls are opt-in only.
+
+Optional View Original Profile message action uses existing application commands and Read Message History. It returns the real speaker's profile privately, never the source channel or message link. No new bot grants, gateway intents or installation scopes.
+
+Native media metadata, spoiler fallback protection, silent delivery, link-preview suppression and current-room reaction validation use existing Attach Files, Embed Links, Read Message History and Add Reactions permissions. No new grants, intents or scopes.

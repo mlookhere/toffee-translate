@@ -14,7 +14,7 @@ from ..discord_utils import (
     user_language_autocomplete,
 )
 from ..languages import language_name, normalize_language, resolve_user_target
-from ..room_presentation import room_author_name, room_message_text
+from ..room_presentation import profile_link, room_author_name, room_message_text
 from ..translator import TranslationError
 
 log = logging.getLogger(__name__)
@@ -31,11 +31,18 @@ class TranslationCog(commands.Cog):
             callback=self.translate_message_context,
         )
 
+        self.profile_context = app_commands.ContextMenu(
+            name="View Original Profile",
+            callback=self.view_original_profile,
+        )
+
     async def cog_load(self) -> None:
         self.bot.tree.add_command(self.translate_context)
+        self.bot.tree.add_command(self.profile_context)
 
     async def cog_unload(self) -> None:
         self.bot.tree.remove_command(self.translate_context.name, type=self.translate_context.type)
+        self.bot.tree.remove_command(self.profile_context.name, type=self.profile_context.type)
 
     async def _fallback_target(self, interaction: discord.Interaction) -> str:
         if interaction.guild_id is not None:
@@ -164,6 +171,53 @@ class TranslationCog(commands.Cog):
             else "Your messages may be translated in configured auto-translation channels."
         )
         await interaction.response.send_message(message, ephemeral=True)
+
+    async def view_original_profile(self, interaction: discord.Interaction, message: discord.Message) -> None:
+        """Resolve a linked speaker without exposing their original channel or message."""
+        unavailable = "The original speaker's profile is unavailable."
+        guild = interaction.guild
+        if (guild is None or message.guild is None or message.guild.id != guild.id
+                or interaction.channel_id != message.channel.id
+                or not interaction.permissions.view_channel
+                or not interaction.permissions.read_message_history
+                or not self.bot.guild_access_allowed(guild.id)):
+            await interaction.response.send_message(unavailable, ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        author = None
+        try:
+            if message.webhook_id is None:
+                if not message.author.bot:
+                    author = message.author
+            else:
+                link = await self.bot.store.get_bridge_origin_for_translated(guild.id, message.id)
+                if link is not None and link.destination_channel_id == message.channel.id:
+                    room = await self.bot.store.get_translation_room_for_channel(guild.id, message.channel.id)
+                    if room is not None and room.enabled:
+                        members = await self.bot.store.list_translation_room_channels(room.room_id)
+                        destination = next((member for member in members if member.channel_id == message.channel.id), None)
+                        source = guild.get_channel(link.origin_channel_id)
+                        if destination is not None and source is not None and hasattr(source, "fetch_message"):
+                            route = (guild.id, source.id, message.channel.id, room.room_id, destination.language)
+                            if await self.bot.store.room_route_active(*route):
+                                original = await source.fetch_message(link.origin_message_id)
+                                if (original.webhook_id is None and not original.author.bot
+                                        and await self.bot.store.room_route_active(*route)):
+                                    author = original.author
+        except discord.HTTPException:
+            log.debug("Original profile lookup unavailable for message %s", message.id)
+
+        if author is None or not self.bot.guild_access_allowed(guild.id):
+            await interaction.followup.send(unavailable, ephemeral=True)
+            return
+
+        await interaction.followup.send(
+            f"<@{author.id}> · [Open profile]({profile_link(author.id)})",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+            suppress_embeds=True,
+        )
 
     async def translate_message_context(self, interaction: discord.Interaction, message: discord.Message) -> None:
         """Right-click → Apps → Translate.

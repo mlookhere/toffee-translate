@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 from translator_bot.cache import TTLCache
 from translator_bot.text_utils import is_translatable_message
 from translator_bot.room_presentation import (
-    ReplyPreview, attachment_fallback, room_author_name, room_body, room_chunks,
+    ReplyPreview, attachment_fallback, reply_excerpt, room_author_name, room_body, room_chunks,
     room_description, room_message_text,
 )
 
@@ -25,13 +25,15 @@ class PreparedAttachment:
     spoiler: bool
     url: str
     data: bytes | None
+    description: str | None = None
 
 
 class FakeFile:
-    def __init__(self, stream, *, filename, spoiler):
+    def __init__(self, stream, *, filename, spoiler, description=None):
         self.stream = stream
         self.filename = filename
         self.spoiler = spoiler
+        self.description = description
 
     def close(self):
         self.stream.close()
@@ -44,11 +46,12 @@ def isolated_listener():
     listener = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ListenerCog")
     selected = {
         "_send_pretranslated_room_copy", "_files_from_prepared", "_translation_tier",
-        "_apply_room_translation_updates", "_refresh_room_reply_preview",
+        "_apply_room_translation_updates", "_refresh_room_reply_preview", "_room_reply_preview", "_translated_reply_url",
+        "_sync_room_reaction", "_reaction_targets", "_reaction_state", "_promote_room_attachments",
         "_send_room_copy", "_room_group_lock", "_room_delivery_current",
         "_handle_room_delete", "_delete_room_group", "_delete_room_webhook_messages",
         "_delete_all_room_copies", "_delete_bulk_room_copies",
-        "_edit_existing_room_copy", "_after_room_copy_delivery", "_refresh_room_message",
+        "_edit_existing_room_copy", "_sync_copy_preview_flag", "_after_room_copy_delivery", "_refresh_room_message",
         "_delete_mapped_room_copies", "_retry_pending_room_deletions", "on_raw_message_edit",
         "_broadcast_room_message", "_consume_background_task", "_attachment_link_fallbacks",
         "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
@@ -66,7 +69,7 @@ def isolated_listener():
     isolated_class = ast.ClassDef(name="IsolatedListener", bases=[], keywords=[], body=methods, decorator_list=[])
     module = ast.fix_missing_locations(ast.Module(body=[isolated_class], type_ignores=[]))
     discord = SimpleNamespace(
-        File=FakeFile,
+        File=FakeFile, Message=SimpleNamespace,
         AllowedMentions=SimpleNamespace(none=lambda: None),
         HTTPException=RuntimeError, Forbidden=PermissionError, NotFound=FileNotFoundError,
     )
@@ -74,6 +77,8 @@ def isolated_listener():
         "discord": discord, "io": io, "time": time, "log": logging.getLogger(__name__),
         "room_chunks": room_chunks, "room_body": room_body, "room_description": room_description,
         "attachment_fallback": attachment_fallback, "PreparedAttachment": PreparedAttachment,
+        "ReplyPreview": ReplyPreview, "reply_excerpt": reply_excerpt,
+        "room_author_name": room_author_name, "room_message_text": room_message_text,
         "asyncio": asyncio, "defaultdict": defaultdict, "deque": deque, "BRIDGE_CONTENT_LIMIT": 1950,
         "is_translatable_message": is_translatable_message, "TranslationError": ValueError,
     }
@@ -145,9 +150,11 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._room_deleted = TTLCache(100, 3600)
         self.cog._room_internal_deletes = TTLCache(100, 600)
         self.cog._room_locks = WeakValueDictionary()
+        self.cog._reaction_locks = WeakValueDictionary()
         self.cog._room_recovery_lock = asyncio.Lock()
         self.cog._room_delivery_locks = WeakValueDictionary()
         self.cog._room_translation_cache = TTLCache(100, 180)
+        self.cog._room_media_fallbacks = TTLCache(100, 180)
         self.cog._room_dispatch_inputs = TTLCache(100, 60)
         self.cog._room_dispatch_jobs = {}
         self.cog._room_dispatch_wake = asyncio.Event()
@@ -227,11 +234,11 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_delayed_reply_refresh_replaces_header_without_touching_translation(self):
         preview = ReplyPreview("friend", "https://discord.com/channels/1/20/499", "New parent preview")
-        initial = ReplyPreview("friend", "https://discord.com/channels/1/10/101", "Original parent")
+        initial = ReplyPreview("friend", None, "…")
         self.cog._room_reply_preview.return_value = preview
         self.cog._translated_reply_url = AsyncMock(return_value=preview.url)
         self.cog._room_versions[(1, 10, 100)] = 1
-        posted = SimpleNamespace(content="↪ [friend](https://discord.com/channels/1/10/101)\n> Original parent\n\nBest translation https://example.org/image.png")
+        posted = SimpleNamespace(content=room_description("Best translation https://example.org/image.png", initial))
         self.webhook.fetch_message.return_value = posted
         async def edit(message_id, *, content, allowed_mentions):
             posted.content = content
@@ -1197,3 +1204,293 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.mark_room_delivery_uncertain.assert_awaited_once_with(delivery.key)
         self.store.retry_room_delivery.assert_not_awaited()
         self.store.acknowledge_room_delivery_part.assert_not_awaited()
+
+    def _reply_parent(self):
+        self.message.reference = SimpleNamespace(
+            channel_id=10, guild_id=1, message_id=101,
+            resolved=SimpleNamespace(content="Foreign source text", webhook_id=None,
+                                     author=SimpleNamespace(display_name="friend")),
+        )
+        del self.cog._room_reply_preview
+
+    async def test_reply_without_local_parent_uses_neutral_header_only(self):
+        self._reply_parent()
+        self.store.get_bridge_message_links_for_destination.return_value = []
+        preview = await self.cog._room_reply_preview(self.message, 20, 1, "ko")
+        self.assertEqual(preview, ReplyPreview("friend", None, "…"))
+        self.assertNotIn("Foreign source", room_description("답장", preview))
+        self.assertNotIn("/channels/", room_description("답장", preview))
+        self.assertEqual(room_body(room_description("답장", preview)), "답장")
+
+    async def test_reply_uses_local_parent_excerpt_and_jump(self):
+        self._reply_parent()
+        self.store.get_bridge_message_links_for_destination.return_value = [
+            SimpleNamespace(part_index=0, translated_message_id=499),
+        ]
+        self.destination.fetch_message = AsyncMock(return_value=SimpleNamespace(
+            content="이전 메시지", webhook_id=42, embeds=[],
+            author=SimpleNamespace(display_name="friend"),
+        ))
+        preview = await self.cog._room_reply_preview(self.message, 20, 1, "ko")
+        self.assertEqual(preview, ReplyPreview("friend", "https://discord.com/channels/1/20/499", "이전 메시지"))
+        self.destination.fetch_message.assert_awaited_once_with(499)
+
+    async def test_reply_from_translated_copy_points_to_original_in_destination(self):
+        self._reply_parent()
+        self.store.get_bridge_origin_for_translated.return_value = SimpleNamespace(
+            origin_channel_id=20, origin_message_id=777, destination_channel_id=10,
+        )
+        self.destination.fetch_message = AsyncMock(return_value=SimpleNamespace(
+            content="원본", webhook_id=None, author=SimpleNamespace(display_name="friend"),
+        ))
+        preview = await self.cog._room_reply_preview(self.message, 20, 1, "ko")
+        self.assertEqual(preview.url, "https://discord.com/channels/1/20/777")
+        self.assertEqual(preview.excerpt, "원본")
+
+    async def test_cross_channel_reference_never_fetches_or_quotes_parent(self):
+        self._reply_parent()
+        self.message.reference.channel_id = 999
+        self.assertIsNone(await self.cog._room_reply_preview(self.message, 20, 1, "ko"))
+        self.store.get_bridge_origin_for_translated.assert_not_awaited()
+
+    async def test_stale_parent_route_does_not_expose_old_copy(self):
+        self._reply_parent()
+        self.store.room_route_active.return_value = False
+        preview = await self.cog._room_reply_preview(self.message, 20, 1, "ko")
+        self.assertIsNone(preview.url)
+        self.assertEqual(preview.excerpt, "…")
+        self.store.get_bridge_message_links_for_destination.assert_not_awaited()
+
+    async def test_native_attachment_keeps_alt_text_and_spoiler(self):
+        self.message.flags = SimpleNamespace(suppress_notifications=True, suppress_embeds=True)
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="Photo", translated=False,
+            prepared_attachments=(PreparedAttachment("photo.png", True, "https://cdn.example/photo.png", b"image", "A sunset"),),
+        )
+        kwargs = self.webhook.send.await_args.kwargs
+        self.assertTrue(kwargs["silent"])
+        self.assertTrue(kwargs["suppress_embeds"])
+        self.assertTrue(kwargs["files"][0].spoiler)
+        self.assertEqual(kwargs["files"][0].description, "A sunset")
+        kwargs["files"][0].close()
+
+    async def test_spoiler_fallback_remains_hidden_and_does_not_unfurl(self):
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="", translated=False,
+            prepared_attachments=(PreparedAttachment("private.png", True, "https://cdn.example/private.png", None),),
+        )
+        kwargs = self.webhook.send.await_args.kwargs
+        self.assertTrue(kwargs["suppress_embeds"])
+        self.assertEqual(kwargs["content"], "||📎 [private.png](<https://cdn.example/private.png>)||")
+
+    async def test_refinement_keeps_actual_fallback_after_upload_rejection(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        item = PreparedAttachment("photo.png", False, "https://cdn.example/photo.png", b"image")
+        rejection = RuntimeError("upload rejected")
+        rejection.status = 413
+        self.webhook.send.side_effect = [rejection, SimpleNamespace(id=501)]
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="First", translated=False,
+            prepared_attachments=(item,), version=1,
+        )
+        result = SimpleNamespace(translated="Improved", engine="gemini", source="en", target="ko")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(item,), version_key=key, version=1,
+            metric="room_final_quality", pipeline_started=0,
+        )
+        self.assertEqual(self.webhook.edit_message.await_args.kwargs["content"], "Improved\nhttps://cdn.example/photo.png")
+        self.assertNotIn("attachments", self.webhook.edit_message.await_args.kwargs)
+
+    async def test_refinement_without_media_receipt_preserves_existing_message(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        item = PreparedAttachment("photo.png", False, "https://cdn.example/photo.png", b"image")
+        result = SimpleNamespace(translated="Improved", engine="gemini", source="en", target="ko")
+        await self.cog._apply_room_translation_updates(
+            self.message, [self.member], updates={"ko": result}, current={},
+            prepared_attachments=(item,), version_key=key, version=1,
+            metric="room_final_quality", pipeline_started=0,
+        )
+        self.webhook.edit_message.assert_not_awaited()
+
+    def _reaction_fixture(self):
+        links = [SimpleNamespace(destination_channel_id=20, translated_message_id=501, part_index=0),
+                 SimpleNamespace(destination_channel_id=30, translated_message_id=502, part_index=0)]
+        self.store.get_bridge_message_links.return_value = links
+        self.store.get_translation_room_for_channel = AsyncMock(return_value=SimpleNamespace(enabled=True, room_id=1))
+        self.store.list_translation_room_channels = AsyncMock(return_value=[
+            SimpleNamespace(channel_id=cid, language=lang, enabled=True)
+            for cid, lang in ((10, "en"), (20, "ko"), (30, "es"))
+        ])
+        self.cog._resolve_room_reaction_origin = AsyncMock(return_value=(10, 100, 0, links))
+        self.bot.user = SimpleNamespace(id=999)
+        self.bot.app_emojis.reaction_key = str
+        self.bot.app_emojis.reaction_token = AsyncMock(return_value="👍")
+        payload = SimpleNamespace(guild_id=1, channel_id=10, message_id=100, emoji="👍")
+        messages = {cid: SimpleNamespace(reactions=[], add_reaction=AsyncMock(), remove_reaction=AsyncMock())
+                    for cid in (10, 20, 30)}
+        self.cog._fetch_room_reaction_message = AsyncMock(side_effect=lambda channel, _: messages[channel])
+        return payload, messages
+
+    async def test_reaction_never_reaches_unlinked_destination(self):
+        payload, messages = self._reaction_fixture()
+        messages[10].reactions = [SimpleNamespace(emoji="👍", count=1, me=False)]
+        self.store.room_route_active.side_effect = lambda guild, src, dst, room, language: dst != 30
+        await self.cog._sync_room_reaction(payload)
+        messages[20].add_reaction.assert_awaited_once_with("👍")
+        messages[30].add_reaction.assert_not_awaited()
+        self.assertNotIn((30, 502), [call.args for call in self.cog._fetch_room_reaction_message.await_args_list])
+
+    async def test_reaction_from_unlinked_copy_cannot_affect_original(self):
+        payload, messages = self._reaction_fixture()
+        payload.channel_id = 30
+        payload.message_id = 502
+        self.store.room_route_active.return_value = False
+        await self.cog._sync_room_reaction(payload)
+        self.cog._fetch_room_reaction_message.assert_not_awaited()
+        messages[10].add_reaction.assert_not_awaited()
+
+    async def test_unavailable_view_does_not_cause_false_reaction_removal(self):
+        payload, messages = self._reaction_fixture()
+        messages[20].reactions = [SimpleNamespace(emoji="👍", count=1, me=True)]
+        self.cog._fetch_room_reaction_message.side_effect = lambda channel, _: None if channel == 30 else messages[channel]
+        await self.cog._sync_room_reaction(payload)
+        messages[20].remove_reaction.assert_not_awaited()
+
+    async def test_media_only_broadcast_waits_for_bounded_attachment_preparation(self):
+        from unittest.mock import Mock
+        self.message.content = ""
+        self.message.attachments = [SimpleNamespace()]
+        prepared = (PreparedAttachment("image.png", False, "https://cdn.example/image.png", b"image"),)
+        room = SimpleNamespace(enabled=True, primary_channel_id=10, primary_language="en")
+        members = [SimpleNamespace(channel_id=10, language="en", enabled=True),
+                   SimpleNamespace(channel_id=20, language="ko", enabled=True)]
+        self.bot.app_emojis.prewarm = AsyncMock()
+        self.cog._resolve_room_source_language = AsyncMock(return_value=SimpleNamespace(
+            language="en", method="test", confidence=None, margin=None,
+        ))
+        async def prepare(message):
+            await asyncio.sleep(0)
+            return prepared
+        self.cog._prepare_room_attachments = AsyncMock(side_effect=prepare)
+        self.cog._safe_send_pretranslated_room_copy = AsyncMock(return_value=True)
+        self.bot.engine.start_translate_many_fast = Mock()
+        self.assertTrue(await self.cog._broadcast_room_message(self.message, room, members))
+        self.assertEqual(self.cog._safe_send_pretranslated_room_copy.await_args.kwargs["prepared_attachments"], prepared)
+        self.bot.engine.start_translate_many_fast.assert_not_called()
+
+    def _media_promotion_fixture(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        item = PreparedAttachment("image.png", False, "https://cdn.example/image.png", None)
+        recovered = PreparedAttachment(item.filename, item.spoiler, item.url, b"image")
+        self.cog._room_media_fallbacks.set((key, 1, 20), (item.url,))
+        retained = SimpleNamespace(id=42)
+        self.webhook.fetch_message.return_value = SimpleNamespace(
+            id=501, content="Current translation\n" + item.url, attachments=[retained],
+        )
+        self.cog._prepare_room_attachments = AsyncMock(return_value=(recovered,))
+        return key, item, retained
+
+    async def test_temporary_attachment_is_promoted_without_retranslation_or_repost(self):
+        key, item, retained = self._media_promotion_fixture()
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        args = self.webhook.edit_message.await_args
+        self.assertEqual(args.args, (501,))
+        self.assertEqual(args.kwargs["content"], "Current translation")
+        self.assertIs(args.kwargs["attachments"][0], retained)
+        self.assertEqual(args.kwargs["attachments"][1].filename, "image.png")
+        self.assertEqual(self.cog._room_media_fallbacks.get((key, 1, 20)), ())
+        self.webhook.send.assert_not_awaited()
+        self.store.replace_bridge_message_links.assert_not_awaited()
+
+    async def test_attachment_promotion_failure_keeps_existing_fallback_receipt(self):
+        key, item, _ = self._media_promotion_fixture()
+        self.webhook.edit_message.side_effect = RuntimeError("upload rejected")
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        self.assertEqual(self.cog._room_media_fallbacks.get((key, 1, 20)), (item.url,))
+        self.webhook.send.assert_not_awaited()
+
+    async def test_attachment_promotion_never_mutates_stale_generation(self):
+        key, item, _ = self._media_promotion_fixture()
+        self.cog._room_versions[key] = 2
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        self.cog._prepare_room_attachments.assert_not_awaited()
+        self.webhook.edit_message.assert_not_awaited()
+
+    async def test_attachment_promotion_skips_multipart_and_unmapped_suffix(self):
+        key, item, _ = self._media_promotion_fixture()
+        self.store.get_bridge_message_links_for_destination.return_value = [
+            SimpleNamespace(translated_message_id=501), SimpleNamespace(translated_message_id=502),
+        ]
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        self.webhook.fetch_message.assert_not_awaited()
+        self.store.get_bridge_message_links_for_destination.return_value = [SimpleNamespace(translated_message_id=501)]
+        self.webhook.fetch_message.return_value.content = "Different text"
+        await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
+        self.webhook.edit_message.assert_not_awaited()
+
+    async def test_edit_updates_preview_flag_only_when_needed(self):
+        self.message.flags = SimpleNamespace(suppress_embeds=True)
+        edited = SimpleNamespace(id=501, flags=SimpleNamespace(suppress_embeds=False))
+        self.webhook.edit_message.return_value = edited
+        copy = SimpleNamespace(webhook_id=42, flags=edited.flags, edit=AsyncMock())
+        self.destination.fetch_message = AsyncMock(return_value=copy)
+        self.assertTrue(await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="https://example.org", translated=False,
+            prepared_attachments=(), replace_existing=True,
+        ))
+        copy.edit.assert_awaited_once_with(suppress=True)
+        self.webhook.send.assert_not_awaited()
+        self.destination.fetch_message.reset_mock()
+        copy.edit.reset_mock()
+        edited.flags.suppress_embeds = True
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="https://example.org", translated=False,
+            prepared_attachments=(), replace_existing=True,
+        )
+        self.destination.fetch_message.assert_not_awaited()
+
+    async def test_preview_flag_can_be_restored_without_reposting(self):
+        self.message.flags = SimpleNamespace(suppress_embeds=False)
+        edited = SimpleNamespace(id=501, flags=SimpleNamespace(suppress_embeds=True))
+        self.webhook.edit_message.return_value = edited
+        copy = SimpleNamespace(webhook_id=42, flags=edited.flags, edit=AsyncMock())
+        self.destination.fetch_message = AsyncMock(return_value=copy)
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="https://example.org", translated=False,
+            prepared_attachments=(), replace_existing=True,
+        )
+        copy.edit.assert_awaited_once_with(suppress=False)
+
+    async def test_preview_sync_never_changes_human_message_or_stale_route(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        edited = SimpleNamespace(id=501, flags=SimpleNamespace(suppress_embeds=False))
+        copy = SimpleNamespace(webhook_id=None, flags=edited.flags, edit=AsyncMock())
+        self.destination.fetch_message = AsyncMock(return_value=copy)
+        await self.cog._sync_copy_preview_flag(key, 20, edited, suppress=True, room_id=1, language="ko", version=1)
+        copy.edit.assert_not_awaited()
+        copy.webhook_id = 42
+        self.store.room_route_active.return_value = False
+        await self.cog._sync_copy_preview_flag(key, 20, edited, suppress=True, room_id=1, language="ko", version=1)
+        copy.edit.assert_not_awaited()
+
+    async def test_flags_only_human_edit_synchronizes_but_unfurl_does_not(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        self.cog._refresh_room_message = AsyncMock()
+        payload = SimpleNamespace(
+            guild_id=1, channel_id=10, message_id=100,
+            data={"flags": 4},
+            cached_message=SimpleNamespace(flags=SimpleNamespace(suppress_embeds=False)),
+        )
+        await self.cog.on_raw_message_edit(payload)
+        self.cog._refresh_room_message.assert_awaited_once_with(*key, version=2)
+        self.cog._refresh_room_message.reset_mock()
+        payload.data = {"flags": 0, "embeds": []}
+        payload.cached_message = None
+        await self.cog.on_raw_message_edit(payload)
+        self.cog._refresh_room_message.assert_not_awaited()

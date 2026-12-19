@@ -39,6 +39,7 @@ class PreparedAttachment:
     spoiler: bool
     url: str
     data: bytes | None
+    description: str | None = None
 
 
 class ListenerCog(commands.Cog):
@@ -63,6 +64,7 @@ class ListenerCog(commands.Cog):
         self._room_dispatch_jobs: dict[tuple[int, int, int], asyncio.Task] = {}
         self._room_dispatch_inputs = TTLCache(512, 60)
         self._room_translation_cache = TTLCache(1024, 180)
+        self._room_media_fallbacks = TTLCache(1024, 180)
         self._room_delivery_locks: WeakValueDictionary[tuple[int, int, int, int], asyncio.Lock] = WeakValueDictionary()
 
     def _room_group_lock(self, key: tuple[int, int, int]) -> asyncio.Lock:
@@ -448,9 +450,10 @@ class ListenerCog(commands.Cog):
 
         # Prefer attachment bytes only when they are already available. Otherwise
         # use Discord CDN links in the first copy and let conversation text flow.
-        if media_task.done():
+        if message.attachments or media_task.done():
             try:
-                prepared_attachments = media_task.result()
+                # Reads already have a bounded timeout and run concurrently with translation.
+                prepared_attachments = await media_task
             except Exception:
                 prepared_attachments = self._attachment_link_fallbacks(message)
         else:
@@ -501,6 +504,11 @@ class ListenerCog(commands.Cog):
         first_visible_ms = (time.perf_counter() - pipeline_started) * 1000.0
         self.bot.engine.record_performance("room_first_visible", first_visible_ms)
 
+        if any(item.data is None for item in prepared_attachments):
+            self._spawn(self._promote_room_attachments(
+                message, destinations, prepared_attachments, version_key, version,
+            ))
+
         if translatable and fast_job is not None:
             self._spawn(
                 self._finish_room_message(
@@ -533,6 +541,7 @@ class ListenerCog(commands.Cog):
                 spoiler=attachment.is_spoiler(),
                 url=attachment.url,
                 data=None,
+                description=getattr(attachment, "description", None),
             )
             for attachment in message.attachments
         )
@@ -563,6 +572,77 @@ class ListenerCog(commands.Cog):
             old = self._room_translation_cache.get(key)
             if self._translation_tier(result) >= self._translation_tier(old):
                 self._room_translation_cache.set(key, result)
+
+    async def _promote_room_attachments(
+        self, message: discord.Message, destinations: list[TranslationRoomChannel],
+        prepared: tuple[PreparedAttachment, ...], key: tuple[int, int, int], version: int,
+    ) -> None:
+        """One bounded retry for temporary download failures, without reposting."""
+        missing = [item for item in prepared if item.data is None]
+        if not missing or message.stickers or not self._room_delivery_current(key, version):
+            return
+        expected = tuple(attachment_fallback(item.filename, item.url, spoiler=item.spoiler) for item in missing)
+        refreshed = await self._prepare_room_attachments(message)
+        by_url = {item.url: item for item in refreshed}
+        recovered = [by_url.get(item.url) for item in missing]
+        if any(item is None or item.data is None for item in recovered):
+            return
+
+        for member in destinations:
+            destination_id = member.channel_id
+            media_key = (key, version, destination_id)
+            lock = self._room_delivery_locks.setdefault((*key, destination_id), asyncio.Lock())
+            async with lock, self._room_group_lock(key):
+                if not self._room_delivery_current(key, version):
+                    return
+                if self._room_media_fallbacks.get(media_key) != expected:
+                    continue
+                if not await self._room_route_active(key, destination_id, member.room_id, member.language):
+                    continue
+                if await self.bot.store.has_room_deliveries(key, destination_id):
+                    continue
+                if destination_id in await self.bot.store.terminal_room_destinations(key):
+                    continue
+                links = await self.bot.store.get_bridge_message_links_for_destination(*key, destination_id)
+                if len(links) != 1:
+                    continue
+                files = []
+                try:
+                    channel = self.bot.get_channel(destination_id) or await self.bot.fetch_channel(destination_id)
+                    webhook = await self.bot.bridge_webhooks.ensure(channel)
+                    copy = await webhook.fetch_message(links[0].translated_message_id)
+                    suffix = "\n".join(expected)
+                    content = copy.content or ""
+                    if content == suffix:
+                        content = ""
+                    elif content.endswith("\n" + suffix):
+                        content = content[:-len(suffix)]
+                        if not content.endswith("\n\n"):
+                            content = content[:-1]
+                    else:
+                        continue
+                    files, _ = self._files_from_prepared(tuple(recovered))
+                    if len(copy.attachments) + len(files) > 10:
+                        continue
+                    if not await self._room_route_active(key, destination_id, member.room_id, member.language):
+                        continue
+                    if not self._room_delivery_current(key, version):
+                        return
+                    edited = await webhook.edit_message(
+                        copy.id, content=content or None, attachments=[*copy.attachments, *files],
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    self._room_media_fallbacks.set(media_key, ())
+                    await self._sync_copy_preview_flag(
+                        key, destination_id, edited,
+                        suppress=bool(getattr(getattr(message, "flags", None), "suppress_embeds", False)),
+                        room_id=member.room_id, language=member.language, version=version,
+                    )
+                except (discord.HTTPException, discord.Forbidden, discord.NotFound, OSError) as exc:
+                    log.debug("Could not upgrade room attachment for %s: %s", media_key, exc)
+                finally:
+                    for file in files:
+                        file.close()
 
     async def _finish_room_message(
         self,
@@ -660,49 +740,63 @@ class ListenerCog(commands.Cog):
                 if result.translated.strip() == previous.translated.strip():
                     continue
 
-            rendered = await self.bot.app_emojis.rewrite(result.translated)
-            reply_preview = await self._room_reply_preview(message, destination_member.channel_id)
-
-            fallback_lines = [
-                attachment_fallback(item.filename, item.url, spoiler=item.spoiler)
-                for item in prepared_attachments if item.data is None
-            ]
-            if message.stickers:
-                for sticker in message.stickers:
-                    url = getattr(sticker, "url", None)
-                    fallback_lines.append(str(url) if url else f"[Sticker: {sticker.name}]")
-            if fallback_lines:
-                suffix = "\n".join(fallback_lines)
-                rendered = f"{rendered}\n{suffix}".strip() if rendered else suffix
-
-            chunks = room_chunks(rendered, reply_preview, BRIDGE_CONTENT_LIMIT)
-            destination = self.bot.get_channel(destination_member.channel_id)
-            if destination is None:
-                try:
-                    destination = await self.bot.fetch_channel(destination_member.channel_id)
-                except discord.HTTPException:
-                    continue
-            try:
-                webhook = await self.bot.bridge_webhooks.ensure(destination)
-                username = (getattr(message.author, "display_name", None) or message.author.name or "Discord user")[:80]
-                avatar = getattr(getattr(message.author, "display_avatar", None), "url", None)
-                ids = await self._edit_existing_room_copy(
-                    version_key, destination_member.channel_id, webhook, chunks, None,
-                    username=username, avatar=avatar, version=version,
-                    room_id=destination_member.room_id, language=destination_member.language,
+            lock = self._room_delivery_locks.setdefault((*version_key, destination_member.channel_id), asyncio.Lock())
+            async with lock:
+                rendered = await self.bot.app_emojis.rewrite(result.translated)
+                reply_preview = await self._room_reply_preview(
+                    message, destination_member.channel_id, destination_member.room_id, destination_member.language,
                 )
-                if ids and self._room_delivery_current(version_key, version):
-                    await self._after_room_copy_delivery(
-                        message, destination_member.channel_id, ids, reply_preview,
-                        translated=False, version=version,
-                        room_id=destination_member.room_id, language=destination_member.language,
+
+                fallback_lines = []
+                if prepared_attachments:
+                    actual = self._room_media_fallbacks.get(
+                        (version_key, version, destination_member.channel_id),
                     )
-                    edited += 1
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
-                log.debug(
-                    "Could not apply %s update for message %s -> channel %s: %s",
-                    metric, message.id, destination_member.channel_id, exc,
-                )
+                    if actual is None:
+                        continue  # Never risk removing an already delivered file URL.
+                    fallback_lines = list(actual)
+                if message.stickers:
+                    for sticker in message.stickers:
+                        url = getattr(sticker, "url", None)
+                        fallback_lines.append(str(url) if url else f"[Sticker: {sticker.name}]")
+                if fallback_lines:
+                    suffix = "\n".join(fallback_lines)
+                    rendered = f"{rendered}\n{suffix}".strip() if rendered else suffix
+
+                chunks = room_chunks(rendered, reply_preview, BRIDGE_CONTENT_LIMIT)
+                destination = self.bot.get_channel(destination_member.channel_id)
+                if destination is None:
+                    try:
+                        destination = await self.bot.fetch_channel(destination_member.channel_id)
+                    except discord.HTTPException:
+                        continue
+                try:
+                    webhook = await self.bot.bridge_webhooks.ensure(destination)
+                    username = (getattr(message.author, "display_name", None) or message.author.name or "Discord user")[:80]
+                    avatar = getattr(getattr(message.author, "display_avatar", None), "url", None)
+                    ids = await self._edit_existing_room_copy(
+                        version_key, destination_member.channel_id, webhook, chunks, None,
+                        username=username, avatar=avatar, version=version,
+                        room_id=destination_member.room_id, language=destination_member.language,
+                        send_flags={
+                            "silent": True,  # Refinement-created parts should not notify again.
+                            "suppress_embeds": bool(getattr(getattr(message, "flags", None), "suppress_embeds", False))
+                            or any(item.spoiler and attachment_fallback(item.filename, item.url, spoiler=True) in fallback_lines
+                                   for item in prepared_attachments),
+                        },
+                    )
+                    if ids and self._room_delivery_current(version_key, version):
+                        await self._after_room_copy_delivery(
+                            message, destination_member.channel_id, ids, reply_preview,
+                            translated=False, version=version,
+                            room_id=destination_member.room_id, language=destination_member.language,
+                        )
+                        edited += 1
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+                    log.debug(
+                        "Could not apply %s update for message %s -> channel %s: %s",
+                        metric, message.id, destination_member.channel_id, exc,
+                    )
 
         if edited:
             elapsed_ms = (time.perf_counter() - pipeline_started) * 1000.0
@@ -847,6 +941,7 @@ class ListenerCog(commands.Cog):
                 spoiler=attachment.is_spoiler(),
                 url=attachment.url,
                 data=data,
+                description=getattr(attachment, "description", None),
             )
 
         if not message.attachments:
@@ -870,6 +965,7 @@ class ListenerCog(commands.Cog):
                     io.BytesIO(item.data),
                     filename=item.filename,
                     spoiler=item.spoiler,
+                    description=item.description,
                 )
             )
         return files, fallback_lines
@@ -906,7 +1002,9 @@ class ListenerCog(commands.Cog):
             log.warning("Translation-room destination %s cannot host a webhook", destination_member.channel_id)
             return False
 
-        reply_preview = await self._room_reply_preview(message, destination_member.channel_id)
+        reply_preview = await self._room_reply_preview(
+                message, destination_member.channel_id, destination_member.room_id, destination_member.language,
+            )
         body = rendered
 
         files, fallback_attachment_lines = self._files_from_prepared(
@@ -929,6 +1027,15 @@ class ListenerCog(commands.Cog):
         username = (getattr(message.author, "display_name", None) or message.author.name or "Discord user")[:80]
         avatar = getattr(getattr(message.author, "display_avatar", None), "url", None)
 
+        media_key = (key, version, destination_member.channel_id)
+        flags = getattr(message, "flags", None)
+        send_flags = {
+            "silent": bool(getattr(flags, "suppress_notifications", False)),
+            "suppress_embeds": bool(getattr(flags, "suppress_embeds", False)) or any(
+                item.spoiler and (force_attachment_links or item.data is None)
+                for item in prepared_attachments
+            ),
+        }
         if replace_existing:
             try:
                 existing_ids = await self._edit_existing_room_copy(
@@ -936,6 +1043,7 @@ class ListenerCog(commands.Cog):
                     username=username, avatar=avatar, version=version,
                     room_id=room_id, language=destination_member.language,
                     prepared_attachments=prepared_attachments, force_attachment_links=force_attachment_links,
+                    send_flags=send_flags,
                 )
             except discord.NotFound:
                 raise
@@ -950,6 +1058,8 @@ class ListenerCog(commands.Cog):
                     force_attachment_links=True, version=version, replace_existing=True,
                 )
             if existing_ids is not None:
+                if existing_ids:
+                    self._room_media_fallbacks.set(media_key, tuple(fallback_attachment_lines))
                 await self._after_room_copy_delivery(
                     message, destination_member.channel_id, existing_ids, reply_preview,
                     translated=translated, version=version,
@@ -966,6 +1076,7 @@ class ListenerCog(commands.Cog):
                     "avatar_url": str(avatar) if avatar else None,
                     "allowed_mentions": discord.AllowedMentions.none(),
                     "wait": True,
+                    **send_flags,
                 }
                 if index == 0:
                     if files:
@@ -1017,6 +1128,8 @@ class ListenerCog(commands.Cog):
                     await self._retain_partial_room_delivery(key, destination_member.channel_id, sent_ids)
                 raise
             if files and not force_attachment_links and getattr(exc, "status", None) in (400, 413):
+                for item in files:
+                    item.close()
                 log.warning(
                     "Attachment upload failed for room message %s -> %s; retrying with attachment links: %s",
                     message.id, destination_member.channel_id, exc,
@@ -1028,6 +1141,9 @@ class ListenerCog(commands.Cog):
                     before_send=before_send, on_rejected=on_rejected, on_accepted=on_accepted,
                 )
             raise
+
+        if sent_ids and len(sent_ids) == len(chunks):
+            self._room_media_fallbacks.set(media_key, tuple(fallback_attachment_lines))
 
         if on_accepted is not None:
             # Every returned ID is already durable. Keep it visible to deletion
@@ -1092,12 +1208,38 @@ class ListenerCog(commands.Cog):
             else:
                 await self.bot.store.mark_pending_room_edit(*key)
 
+    async def _sync_copy_preview_flag(
+        self, key: tuple[int, int, int], destination_channel_id: int, edited,
+        *, suppress: bool, room_id: int, language: str, version: int | None,
+    ) -> None:
+        # The public webhook edit API has no suppress parameter. Use the
+        # supported channel Message.edit moderation operation only on mismatch.
+        flags = getattr(edited, "flags", None)
+        if flags is None or not isinstance(getattr(flags, "suppress_embeds", None), bool):
+            return
+        if flags.suppress_embeds == suppress:
+            return
+        try:
+            channel = self.bot.get_channel(destination_channel_id) or await self.bot.fetch_channel(destination_channel_id)
+            copy = await channel.fetch_message(edited.id)
+            if not self._room_delivery_current(key, version):
+                return
+            if not await self._room_route_active(key, destination_channel_id, room_id, language):
+                return
+            if not self._room_delivery_current(key, version):
+                return
+            if copy.webhook_id is not None and copy.flags.suppress_embeds != suppress:
+                await copy.edit(suppress=suppress)
+        except (discord.HTTPException, discord.Forbidden, discord.NotFound, AttributeError) as exc:
+            log.debug("Could not synchronize link preview for %s: %s", key, exc)
+
     async def _edit_existing_room_copy(
         self, key: tuple[int, int, int], destination_channel_id: int, webhook,
         chunks: list[str], files: list[discord.File] | None, *, username: str, avatar,
         version: int | None, room_id: int, language: str,
         prepared_attachments: tuple[PreparedAttachment, ...] = (),
         force_attachment_links: bool = False,
+        send_flags: dict | None = None,
     ) -> list[int] | None:
         """Reuse existing IDs, or recover a copy whose historical webhook disappeared."""
         missing_id = None
@@ -1122,7 +1264,7 @@ class ListenerCog(commands.Cog):
                         if index == 0 and files is not None:
                             kwargs["attachments"] = files
                         try:
-                            await webhook.edit_message(ids[index], **kwargs)
+                            edited = await webhook.edit_message(ids[index], **kwargs)
                         except discord.NotFound as exc:
                             if getattr(exc, "code", None) not in (10008, 10015):
                                 raise
@@ -1146,7 +1288,13 @@ class ListenerCog(commands.Cog):
                                     prepared_attachments, force_links=force_attachment_links,
                                 )
                             if historical is not None:
-                                await historical.edit_message(ids[index], **kwargs)
+                                edited = await historical.edit_message(ids[index], **kwargs)
+                                if send_flags is not None:
+                                    await self._sync_copy_preview_flag(
+                                        key, destination_channel_id, edited,
+                                        suppress=send_flags["suppress_embeds"], room_id=room_id,
+                                        language=language, version=version,
+                                    )
                                 continue
                             # Refinement cannot reconstruct a media-only copy safely.
                             # Retry from the original with full media preparation instead.
@@ -1176,14 +1324,22 @@ class ListenerCog(commands.Cog):
                                 content=piece or None, username=username,
                                 avatar_url=str(avatar) if avatar else None, wait=True,
                                 allowed_mentions=discord.AllowedMentions.none(),
-                                files=kwargs.get("attachments", []),
+                                files=kwargs.get("attachments", []), **(send_flags or {}),
                             )
                             if replacement is None:
                                 raise RuntimeError("Discord did not return a replacement message ID.")
                             updated_ids.insert(index, replacement.id)
+                            edited = replacement
+                        if send_flags is not None:
+                            await self._sync_copy_preview_flag(
+                                key, destination_channel_id, edited,
+                                suppress=send_flags["suppress_embeds"], room_id=room_id,
+                                language=language, version=version,
+                            )
                     else:
                         sent = await webhook.send(
                             **kwargs, username=username, avatar_url=str(avatar) if avatar else None, wait=True,
+                            **{**(send_flags or {}), "silent": True},
                         )
                         if sent is None:
                             return []
@@ -1272,7 +1428,9 @@ class ListenerCog(commands.Cog):
             source_language,
             context=context,
         )
-        reply_preview = await self._room_reply_preview(message, destination_member.channel_id)
+        reply_preview = await self._room_reply_preview(
+                message, destination_member.channel_id, destination_member.room_id, destination_member.language,
+            )
         body = rendered
 
         if force_attachment_links:
@@ -1425,28 +1583,41 @@ class ListenerCog(commands.Cog):
                 fallback_lines.append(attachment_fallback(attachment.filename, attachment.url, spoiler=attachment.is_spoiler()))
         return files, fallback_lines
 
-    async def _translated_reply_url(self, message: discord.Message, destination_channel_id: int) -> str | None:
+    async def _translated_reply_url(
+        self, message: discord.Message, destination_channel_id: int,
+        room_id: int, language: str,
+    ) -> str | None:
         reference = message.reference
         if reference is None or reference.message_id is None or message.guild is None:
+            return None
+        if (reference.channel_id or message.channel.id) != message.channel.id:
+            return None
+        if getattr(reference, "guild_id", None) not in (None, message.guild.id):
             return None
 
         referenced_id = int(reference.message_id)
         reverse = await self.bot.store.get_bridge_origin_for_translated(message.guild.id, referenced_id)
         if reverse is not None:
+            if reverse.destination_channel_id != message.channel.id:
+                return None
             origin_channel_id = reverse.origin_channel_id
             origin_message_id = reverse.origin_message_id
         else:
-            origin_channel_id = int(reference.channel_id or message.channel.id)
+            origin_channel_id = message.channel.id
             origin_message_id = referenced_id
 
+        # The parent must still belong to this room, not merely have an old
+        # bridge mapping from a previous channel configuration.
+        route_source = message.channel.id if origin_channel_id == destination_channel_id else origin_channel_id
+        if not await self.bot.store.room_route_active(
+            message.guild.id, route_source, destination_channel_id, room_id, language,
+        ):
+            return None
         if destination_channel_id == origin_channel_id:
             destination_message_id = origin_message_id
         else:
             links = await self.bot.store.get_bridge_message_links_for_destination(
-                message.guild.id,
-                origin_channel_id,
-                origin_message_id,
-                destination_channel_id,
+                message.guild.id, origin_channel_id, origin_message_id, destination_channel_id,
             )
             if not links:
                 return None
@@ -1458,48 +1629,36 @@ class ListenerCog(commands.Cog):
         )
 
     async def _room_reply_preview(
-        self, message: discord.Message, destination_channel_id: int
+        self, message: discord.Message, destination_channel_id: int,
+        room_id: int, language: str,
     ) -> ReplyPreview | None:
         reference = message.reference
         if reference is None or reference.message_id is None or message.guild is None:
             return None
+        if (reference.channel_id or message.channel.id) != message.channel.id:
+            return None
+        if getattr(reference, "guild_id", None) not in (None, message.guild.id):
+            return None
 
-        target_url = await self._translated_reply_url(message, destination_channel_id)
-        original_id = int(reference.message_id)
-        source_channel_id = int(reference.channel_id or message.channel.id)
         parent = reference.resolved if isinstance(reference.resolved, discord.Message) else None
+        author_name = room_author_name(parent) if parent is not None else "…"
+        target_url = await self._translated_reply_url(message, destination_channel_id, room_id, language)
         if target_url is not None:
-            target_message_id = int(target_url.rsplit("/", 1)[1])
-            if destination_channel_id == source_channel_id and target_message_id == original_id and parent is not None:
-                preview_message = parent
-            else:
-                try:
-                    destination = self.bot.get_channel(destination_channel_id)
-                    if destination is None:
-                        destination = await self.bot.fetch_channel(destination_channel_id)
-                    preview_message = await destination.fetch_message(target_message_id)
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException, AttributeError):
-                    preview_message = parent
-        else:
-            preview_message = parent
-
-        if preview_message is None:
             try:
-                source = self.bot.get_channel(source_channel_id)
-                if source is None:
-                    source = await self.bot.fetch_channel(source_channel_id)
-                preview_message = await source.fetch_message(original_id)
+                destination = self.bot.get_channel(destination_channel_id)
+                if destination is None:
+                    destination = await self.bot.fetch_channel(destination_channel_id)
+                preview_message = await destination.fetch_message(int(target_url.rsplit("/", 1)[1]))
+                preview_text = room_message_text(preview_message)
+                return ReplyPreview(
+                    room_author_name(preview_message), target_url,
+                    reply_excerpt(preview_text) if preview_text.strip() else "📎",
+                )
             except (discord.NotFound, discord.Forbidden, discord.HTTPException, AttributeError):
                 pass
-
-        if target_url is None:
-            target_url = (
-                f"https://discord.com/channels/{message.guild.id}/"
-                f"{source_channel_id}/{original_id}"
-            )
-        author_name = room_author_name(preview_message) if preview_message is not None else "Message"
-        preview_text = room_message_text(preview_message) if preview_message is not None else ""
-        return ReplyPreview(author_name, target_url, reply_excerpt(preview_text))
+        # Never copy a foreign-language excerpt or a source-channel jump URL.
+        # The compact neutral header can be upgraded once the local copy exists.
+        return ReplyPreview(author_name, None, "…")
 
     async def _refresh_room_reply_preview(
         self,
@@ -1516,7 +1675,7 @@ class ListenerCog(commands.Cog):
         if version is None:
             version = self._room_versions.get(version_key)
         last_preview = initial_preview
-        for delay in (0.6, 1.4):
+        for delay in (0.6, 1.4, 3.0):
             await asyncio.sleep(delay)
             if not self._room_delivery_current(version_key, version):
                 return
@@ -1525,10 +1684,8 @@ class ListenerCog(commands.Cog):
             )
             if not any(link.translated_message_id == copy_id for link in links):
                 return
-            if await self._translated_reply_url(message, destination_channel_id) is None:
-                continue
-            preview = await self._room_reply_preview(message, destination_channel_id)
-            if preview is None or preview == last_preview:
+            preview = await self._room_reply_preview(message, destination_channel_id, room_id, language)
+            if preview is None or preview.url is None or preview == last_preview:
                 continue
             try:
                 destination = self.bot.get_channel(destination_channel_id)
@@ -1564,7 +1721,14 @@ class ListenerCog(commands.Cog):
         if payload.guild_id is None or not self.bot.guild_access_allowed(payload.guild_id):
             return
         if "content" not in payload.data and "attachments" not in payload.data:
-            return
+            flags = payload.data.get("flags")
+            if not isinstance(flags, int):
+                return
+            previous = getattr(getattr(payload, "cached_message", None), "flags", None)
+            if previous is not None and previous.suppress_embeds == bool(flags & 4):
+                return
+            if previous is None and "embeds" in payload.data:
+                return  # Ordinary unfurl events are not author edits.
         # Webhook copies are derived views, not independent author inputs.
         # Even an external token-holder edit must never rewrite a human's original
         # or be retranslated into the other rooms.
@@ -1902,13 +2066,15 @@ class ListenerCog(commands.Cog):
         """
         reverse = await self.bot.store.get_bridge_origin_for_translated(payload.guild_id, payload.message_id)
         if reverse is not None:
+            if reverse.destination_channel_id != payload.channel_id:
+                return None
             links = await self.bot.store.get_bridge_message_links(
                 payload.guild_id, reverse.origin_channel_id, reverse.origin_message_id
             )
             return reverse.origin_channel_id, reverse.origin_message_id, reverse.part_index, links
 
         room = await self.bot.store.get_translation_room_for_channel(payload.guild_id, payload.channel_id)
-        if room is None:
+        if room is None or not room.enabled:
             return None
 
         links = await self.bot.store.get_bridge_message_links(
@@ -1982,13 +2148,33 @@ class ListenerCog(commands.Cog):
             links = await self.bot.store.get_bridge_message_links(*key)
             if not links:
                 return
+            room = await self.bot.store.get_translation_room_for_channel(payload.guild_id, origin_channel_id)
+            if room is None or not room.enabled:
+                return
+            members = await self.bot.store.list_translation_room_channels(room.room_id)
+            languages = {member.channel_id: member.language for member in members if member.enabled}
+
+            async def active_destination(channel_id: int) -> bool:
+                return channel_id in languages and await self._room_route_active(
+                    key, channel_id, room.room_id, languages[channel_id],
+                )
+
+            if payload.channel_id != origin_channel_id and not await active_destination(payload.channel_id):
+                return
             targets = self._reaction_targets(origin_channel_id, origin_message_id, part_index, links)
-            messages = await asyncio.gather(
+            targets = [
+                (channel_id, message_id) for channel_id, message_id in targets
+                if channel_id == origin_channel_id or await active_destination(channel_id)
+            ]
+            if len(targets) < 2:
+                return
+            fetched = await asyncio.gather(
                 *(self._fetch_room_reaction_message(channel_id, message_id) for channel_id, message_id in targets)
             )
-            messages = [message for message in messages if message is not None]
+            messages = [message for message in fetched if message is not None]
             if len(messages) < 2:
                 return
+            complete = len(messages) == len(targets)
 
             states = [(message, *self._reaction_state(message, reaction_key)) for message in messages]
             any_human_reaction = any(human_count > 0 for _, human_count, _ in states)
@@ -1997,6 +2183,15 @@ class ListenerCog(commands.Cog):
             if bot_user is None or self._room_deleted.get(key) or not self.bot.guild_access_allowed(payload.guild_id):
                 return
 
+            # Recheck membership after fetching messages and resolving the emoji.
+            # Do not use a stale remote reaction as evidence in a different room.
+            if payload.channel_id != origin_channel_id and not await active_destination(payload.channel_id):
+                return
+            for channel_id, _ in targets:
+                if channel_id != origin_channel_id and not await active_destination(channel_id):
+                    return
+            if self._room_deleted.get(key) or not self.bot.guild_access_allowed(payload.guild_id):
+                return
             jobs = []
             for message, human_count, bot_has in states:
                 # A single bot identity cannot reproduce cross-channel per-user
@@ -2006,7 +2201,7 @@ class ListenerCog(commands.Cog):
                 # remove the bot duplicate so the displayed local count stays honest.
                 if any_human_reaction and human_count == 0 and not bot_has:
                     jobs.append(message.add_reaction(reaction_token))
-                elif bot_has and (not any_human_reaction or human_count > 0):
+                elif bot_has and (human_count > 0 or (complete and not any_human_reaction)):
                     jobs.append(message.remove_reaction(reaction_token, bot_user))
 
             if jobs:

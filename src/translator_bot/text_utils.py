@@ -85,6 +85,14 @@ def chunk_text(text: str, limit: int = 3900) -> list[str]:
             cut = limit
         else:
             cut += 1
+        # Do not cut a Discord URL, mention, emoji, timestamp or code span in
+        # half when that complete token can fit in the next message.
+        for match in PROTECTED_RE.finditer(remaining):
+            if match.start() >= cut:
+                break
+            if match.start() < cut < match.end() and match.end() - match.start() <= limit:
+                cut = match.start() or match.end()
+                break
         chunks.append(remaining[:cut].rstrip())
         remaining = remaining[cut:].lstrip()
     if remaining:
