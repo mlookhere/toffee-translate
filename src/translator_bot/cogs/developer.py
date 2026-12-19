@@ -5,12 +5,14 @@ import logging
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from ..room_access import guild_setup_lock
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 10
+BAN_RETRY_SECONDS = 60
+LEAVE_TIMEOUT_SECONDS = 15
 
 
 def known_guilds(bot) -> list[int]:
@@ -36,6 +38,32 @@ async def update_control(bot, guild_id: int, status: str, actor_id: int, reason:
             return False
         await _write_control(bot, guild_id, status, actor_id, reason)
         return True
+
+
+async def _leave_server(guild) -> bool:
+    """Bound each attempt; a lost response can safely be retried for a banned guild."""
+    try:
+        async with asyncio.timeout(LEAVE_TIMEOUT_SECONDS):
+            await guild.leave()
+        return True
+    except discord.NotFound as exc:
+        if exc.code == 10004:  # Unknown Guild: already absent.
+            return True
+        log.warning("Server removal failed for guild %s (HTTP %s, code %s)", guild.id, exc.status, exc.code)
+    except discord.HTTPException as exc:
+        log.warning("Server removal failed for guild %s (HTTP %s, code %s)", guild.id, exc.status, exc.code)
+    except (TimeoutError, OSError):
+        log.warning("Server removal temporarily unavailable for guild %s", guild.id)
+    return False
+
+
+async def enforce_banned_guild(bot, guild_id: int) -> None:
+    async with guild_setup_lock(guild_id):
+        if bot.guild_controls.get(guild_id) != "banned":
+            return
+        guild = bot.get_guild(guild_id)
+        if guild is not None and not getattr(guild, "unavailable", False):
+            await _leave_server(guild)
 
 
 class ActionConfirm(discord.ui.View):
@@ -80,13 +108,9 @@ class ActionConfirm(discord.ui.View):
                             self.guild_id, interaction.user.id, "leave",
                         )
                         result = f"Left server `{self.guild_id}`. Settings retained."
-                    if guild is not None:
-                        try:
-                            await guild.leave()
-                        except discord.HTTPException:
-                            log.exception("Could not leave guild %s", self.guild_id)
-                            result = ("Server banned; Discord did not let the bot leave. Service remains blocked."
-                                      if self.action == "ban" else "Discord did not let the bot leave. Settings retained.")
+                    if guild is not None and not await _leave_server(guild):
+                        result = ("Server banned; Discord removal will be retried. Service remains blocked."
+                                  if self.action == "ban" else "Discord removal was not confirmed. Settings retained.")
         except Exception:
             log.exception("Developer confirmation failed for guild %s", self.guild_id)
             result = "The action could not finish. Reopen /developer to review the current status."
@@ -266,6 +290,40 @@ class DeveloperPanel(discord.ui.View):
 class DeveloperCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+
+    async def cog_load(self) -> None:
+        self.retry_banned_guilds.start()
+
+    def cog_unload(self) -> None:
+        self.retry_banned_guilds.cancel()
+
+    async def _enforce_bans(self) -> None:
+        # Only inspect persisted banned IDs; no network work for active/paused guilds.
+        for guild_id, status in tuple(self.bot.guild_controls.items()):
+            if status == "banned":
+                await enforce_banned_guild(self.bot, guild_id)
+
+    @tasks.loop(seconds=BAN_RETRY_SECONDS)
+    async def retry_banned_guilds(self) -> None:
+        if self.bot.is_ready():
+            await self._enforce_bans()
+
+    @retry_banned_guilds.before_loop
+    async def _wait_for_ready(self) -> None:
+        await self.bot.wait_until_ready()
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        await self._enforce_bans()
+
+    @commands.Cog.listener()
+    async def on_resumed(self) -> None:
+        await self._enforce_bans()
+
+    @commands.Cog.listener()
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await enforce_banned_guild(self.bot, guild.id)
+
 
     @app_commands.command(name="developer", description="Open the private ToffeeTranslate developer control panel")
     @app_commands.describe(guild_id="Optional server ID to inspect or block, even if the bot has left")

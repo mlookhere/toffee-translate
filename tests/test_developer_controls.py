@@ -11,7 +11,8 @@ import unittest
 from pathlib import Path
 
 from translator_bot.db import GuildSettings, LocalStore
-from translator_bot.cogs.developer import ActionConfirm, update_control
+from translator_bot.cogs.developer import ActionConfirm, DeveloperCog, enforce_banned_guild, update_control
+from translator_bot.room_access import guild_setup_lock
 
 
 class DeveloperControlStoreTests(unittest.TestCase):
@@ -134,6 +135,67 @@ class DeveloperConfirmationTests(unittest.IsolatedAsyncioTestCase):
         await view.confirm.callback(self.interaction)
         self.assertEqual(self.bot.guild_controls, {123: "banned"})
         self.assertIn("Service remains blocked", self.interaction.edit_original_response.await_args.kwargs["content"])
+
+
+class DeveloperEnforcementTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.guilds = {guild_id: SimpleNamespace(id=guild_id, leave=AsyncMock(), unavailable=False)
+                       for guild_id in (123, 456, 789)}
+        self.bot = SimpleNamespace(
+            guild_controls={123: "banned", 456: "paused", 999: "banned"},
+            get_guild=self.guilds.get, is_ready=lambda: True,
+            store=SimpleNamespace(local=SimpleNamespace(set_developer_control_sync=Mock())),
+        )
+        self.cog = DeveloperCog(self.bot)
+
+    async def test_ready_enforces_only_installed_bans(self):
+        await self.cog.on_ready()
+        self.guilds[123].leave.assert_awaited_once()
+        self.guilds[456].leave.assert_not_awaited()
+        self.guilds[789].leave.assert_not_awaited()
+
+    async def test_resume_retries_banned_membership(self):
+        await self.cog.on_resumed()
+        self.guilds[123].leave.assert_awaited_once()
+
+    async def test_join_enforces_ban_but_not_pause(self):
+        for guild in self.guilds.values():
+            await self.cog.on_guild_join(guild)
+        self.guilds[123].leave.assert_awaited_once()
+        self.guilds[456].leave.assert_not_awaited()
+        self.guilds[789].leave.assert_not_awaited()
+
+    async def test_periodic_retry_after_http_failure(self):
+        self.guilds[123].leave.side_effect = [
+            discord.HTTPException(Mock(status=503, reason="Unavailable"), "temporary"), None,
+        ]
+        await self.cog.on_ready()
+        await self.cog.retry_banned_guilds()
+        self.assertEqual(self.guilds[123].leave.await_count, 2)
+        self.assertEqual(self.bot.guild_controls[123], "banned")
+
+    async def test_queued_enforcement_rechecks_status_after_unban(self):
+        async with guild_setup_lock(123):
+            pending = asyncio.create_task(enforce_banned_guild(self.bot, 123))
+            await asyncio.sleep(0)
+            self.bot.guild_controls.pop(123)
+        await pending
+        self.guilds[123].leave.assert_not_awaited()
+
+    async def test_periodic_worker_skips_offline_and_unavailable_guilds(self):
+        self.bot.is_ready = lambda: False
+        await self.cog.retry_banned_guilds()
+        self.bot.is_ready = lambda: True
+        self.guilds[123].unavailable = True
+        await self.cog.retry_banned_guilds()
+        self.guilds[123].leave.assert_not_awaited()
+
+    async def test_periodic_worker_continues_after_timeout(self):
+        self.guilds[123].leave.side_effect = TimeoutError
+        self.bot.guild_controls[789] = "banned"
+        await self.cog.retry_banned_guilds()
+        self.guilds[789].leave.assert_awaited_once()
+        self.assertEqual(self.bot.guild_controls[123], "banned")
 
 
 if __name__ == "__main__":

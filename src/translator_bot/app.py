@@ -187,14 +187,6 @@ class TranslatorBot(commands.Bot):
     async def developer_authorized(self, user: discord.abc.User) -> bool:
         return user.id in self.settings.owner_ids or await self.is_owner(user)
 
-    async def on_guild_join(self, guild: discord.Guild) -> None:
-        if self.guild_controls.get(guild.id) == "banned":
-            log.warning("Leaving banned guild %s (%s)", guild.id, guild.name)
-            try:
-                await guild.leave()
-            except discord.HTTPException:
-                log.exception("Unable to leave banned guild %s", guild.id)
-
     async def setup_hook(self) -> None:
         await self.store.initialize()
         self.guild_controls = await asyncio.to_thread(self.store.local.list_developer_controls_sync)
@@ -239,12 +231,6 @@ class TranslatorBot(commands.Bot):
 
 
     async def on_ready(self) -> None:
-        for guild in tuple(self.guilds):
-            if self.guild_controls.get(guild.id) == "banned":
-                try:
-                    await guild.leave()
-                except discord.HTTPException:
-                    log.exception("Unable to leave banned guild %s", guild.id)
         if self.user:
             log.info(
                 "Ready as %s (%s) | guilds=%d | message_content=%s",
