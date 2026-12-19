@@ -45,7 +45,7 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command.name, "setup")
         self.assertTrue(command.guild_only)
         self.assertTrue(command.default_permissions.manage_guild)
-        self.assertEqual(len(command.parameters), 10)
+        self.assertEqual(len(command.parameters), 11)
 
     def test_pairs_require_both_fields_and_distinct_channels(self):
         for pairs in ([(self.channels[2], None)], [(None, "ko")],
@@ -330,6 +330,35 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         self.bot.bridge_webhooks.ensure_with_retry.side_effect = change_role
         await view.confirm.callback(self.interaction)
         guild.create_text_channel.assert_awaited_once()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+ 
+
+    async def test_self_service_requires_explicit_scope_and_persists_with_link(self):
+        guild, role = self.enable_role_creation()
+        view = await self.role_creation_view(role)
+        view.self_service = True
+        await view.confirm.callback(self.interaction)
+        self.bot.store.link_translation_channels.assert_awaited_once_with(
+            100, 1, [(4, "ko")], 10, "en", expected_snapshot=view.snapshot, self_service_role=(4, 50),
+        )
+        guild.create_text_channel.assert_awaited_once()
+
+    async def test_self_service_role_used_elsewhere_blocks_creation(self):
+        guild, role = self.enable_role_creation()
+        view = await self.role_creation_view(role)
+        view.self_service = True
+        self.channels[3].overwrites = {role: discord.PermissionOverwrite(view_channel=True)}
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_self_service_nsfw_blocked(self):
+        guild, role = self.enable_role_creation()
+        self.channels[1].nsfw = True
+        view = await self.role_creation_view(role)
+        view.self_service = True
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_not_awaited()
         self.bot.store.link_translation_channels.assert_not_awaited()
 
 

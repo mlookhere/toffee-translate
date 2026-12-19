@@ -498,6 +498,13 @@ def _creation_plan(interaction, primary_id, language, snapshot, channels, *, rol
                                 role_id=role.id if role else None, new_overwrites=restricted)
 
 
+def _validate_self_service_scope(role_id, channels, allowed_channel_id=None):
+    # A zero-permission role can still grant access through channel overwrites.
+    for channel in channels.values():
+        if channel.id != allowed_channel_id and any(target.id == role_id for target in channel.overwrites):
+            raise ValueError("Self-service requires a dedicated role with no access rules in other channels.")
+
+
 async def _fresh_language_role(guild, role_id):
     role = next((role for role in await guild.fetch_roles() if role.id == role_id), None)
     if role is None:
@@ -510,7 +517,8 @@ async def _fresh_setup_channels(guild):
 
 
 class GuidedSetupView(discord.ui.View):
-    def __init__(self, bot, interaction, primary_id, primary_language, destinations, snapshot, *, creation=None):
+    def __init__(self, bot, interaction, primary_id, primary_language, destinations, snapshot, *, creation=None,
+                 self_service=False):
         super().__init__(timeout=180)
         self.bot = bot
         self.requester_id = interaction.user.id
@@ -520,6 +528,7 @@ class GuidedSetupView(discord.ui.View):
         self.destinations = destinations
         self.snapshot = snapshot
         self.creation = creation
+        self.self_service = self_service
         self.finished = False
 
     async def interaction_check(self, interaction):
@@ -554,6 +563,10 @@ class GuidedSetupView(discord.ui.View):
                     plan = _creation_plan(interaction, self.primary_id, self.creation.language, snapshot, resolved, role=role)
                     if plan != self.creation:
                         raise ValueError("The channel creation plan changed. Run /setup again.")
+                    if self.self_service:
+                        if not plan.role_id or plan.nsfw:
+                            raise ValueError("Self-service requires a non-age-restricted language channel and a dedicated role.")
+                        _validate_self_service_scope(plan.role_id, resolved, plan.existing_id)
                     channel_id = plan.existing_id
                     if channel_id is None:
                         attempted_creation = True
@@ -610,13 +623,19 @@ class GuidedSetupView(discord.ui.View):
                             or _overwrite_signature(new_channel) != expected
                             or new_channel.nsfw != self.creation.nsfw or new_channel.name != self.creation.name):
                         raise ValueError("Channel access changed during setup. No new links were saved.")
+                options = {}
+                if self.self_service:
+                    _validate_self_service_scope(self.creation.role_id, resolved, channel_id)
+                    options["self_service_role"] = (channel_id, self.creation.role_id)
                 await self.bot.store.link_translation_channels(
                     self.guild_id, self.primary_id, destinations,
-                    self.requester_id, self.primary_language, expected_snapshot=self.snapshot,
+                    self.requester_id, self.primary_language, expected_snapshot=self.snapshot, **options,
                 )
                 result = "Translation room configured. Existing unselected channels and permissions were preserved."
                 if created:
                     result += f" Created <#{created.id}>."
+                if self.self_service:
+                    result += " Self-service role access authorized."
         except ValueError as exc:
             result = str(exc)
             if attempted_creation:
@@ -712,13 +731,15 @@ class AdminCog(commands.Cog):
                                target2=language_autocomplete, target3=language_autocomplete,
                                create_language=language_autocomplete)
     @app_commands.describe(create_language="Optionally create one language channel alongside the primary",
-                           create_role="Optional language-only role allowed to view the new channel")
+                           create_role="Optional language-only role allowed to view the new channel",
+                           self_service="Allow server members to opt into the dedicated language role")
     async def guided_setup(
         self, interaction: discord.Interaction, primary: discord.TextChannel,
         primary_language: str, destination: discord.TextChannel | None = None, target: str | None = None,
         destination2: discord.TextChannel | None = None, target2: str | None = None,
         destination3: discord.TextChannel | None = None, target3: str | None = None,
         create_language: str | None = None, create_role: discord.Role | None = None,
+        self_service: bool = False,
     ) -> None:
         if not await self._require_manage_guild(interaction):
             return
@@ -732,6 +753,8 @@ class AdminCog(commands.Cog):
                 raise ValueError("Choose a valid language for the new channel.")
             if create_role is not None and not new_code:
                 raise ValueError("Choose create_language when selecting a new channel's language role.")
+            if self_service and create_role is None:
+                raise ValueError("Self-service requires an explicitly selected dedicated language role.")
             destinations = _setup_destinations(primary.id, (
                 (destination, target), (destination2, target2), (destination3, target3),
             ), allow_empty=bool(new_code))
@@ -752,6 +775,11 @@ class AdminCog(commands.Cog):
                     preview += f"\nCreate #{creation.name} — {language_name(new_code)} ({location}, {access})."
                 if creation.role_id:
                     preview += "\nLanguage role access is opt-in. Existing channels and member roles will not be changed."
+                if self_service:
+                    if creation.nsfw:
+                        raise ValueError("Self-service is not available for age-restricted channels.")
+                    _validate_self_service_scope(creation.role_id, resolved, creation.existing_id)
+                    preview += "\nAuthorize any member who can read the public primary to opt into this dedicated role. Do not use it for other access or external integrations."
                 if len(preview) > 1900:
                     raise ValueError("The room is too large to preview safely with this setup command.")
         except ValueError as exc:
@@ -760,8 +788,26 @@ class AdminCog(commands.Cog):
         except discord.HTTPException:
             await interaction.edit_original_response(content="Could not inspect the server channels. Run /setup again.")
             return
-        view = GuidedSetupView(self.bot, interaction, primary.id, code, destinations, snapshot, creation=creation)
+        view = GuidedSetupView(self.bot, interaction, primary.id, code, destinations, snapshot,
+                               creation=creation, self_service=self_service)
         await interaction.edit_original_response(content=preview, view=view)
+
+    @mirror.command(name="disable-role-access", description="Stop future self-service role changes for a channel")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    async def disable_role_access(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        if not channel.permissions_for(interaction.user).view_channel:
+            await interaction.response.send_message("You must be able to view that channel.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        lock = _setup_locks.setdefault(interaction.guild_id, asyncio.Lock())
+        async with lock:
+            changed = await self.bot.store.revoke_room_language_role(interaction.guild_id, channel.id)
+        message = ("Self-service access disabled. Existing role memberships and permissions are unchanged."
+                   if changed else "No self-service access is configured for that channel.")
+        await interaction.edit_original_response(content=message)
 
     @mirror.command(name="add", description="Link a channel into a bidirectional translated room")
     @app_commands.default_permissions(manage_guild=True)
