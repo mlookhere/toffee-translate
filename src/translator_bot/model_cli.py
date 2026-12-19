@@ -12,6 +12,7 @@ import shutil
 import time
 
 from .config import Settings
+from .benchmark import TARGETS, latency_summary, measure_trial
 from .languages import language_name, normalize_language
 from .translator import ArgosEngine, TranslationError
 
@@ -278,6 +279,57 @@ async def run(args: argparse.Namespace) -> int:
         finally:
             await engine.close()
 
+    if args.command == "performance-test":
+        failures = 0
+        # Each fan-out starts with a fresh engine; cold means not pre-warmed,
+        # not an OS cache flush. Synthetic unique text avoids warm result-cache hits.
+        try:
+            for count in (1, 3, 8):
+                targets = TARGETS[:count]
+                cold = await measure_trial(
+                    engine, "bro that was a wild match lol <@123456789012345678>", targets,
+                    settings.first_visible_soft_deadline_seconds,
+                    context=("The team barely won.",),
+                )
+                print(f"\n{count} targets | cold (one sample): {cold}")
+                if settings.enable_fastmt:
+                    try:
+                        await engine.fastmt.prepare()
+                    except Exception as exc:
+                        print(f"FastMT warm-up unavailable: {type(exc).__name__}")
+                if settings.enable_cloud_boost:
+                    await engine.prepare_cloud()
+                if settings.enable_qwen_primary:
+                    try:
+                        await engine.qwen.prepare()
+                    except Exception as exc:
+                        print(f"Qwen warm-up unavailable: {type(exc).__name__}")
+                trials = []
+                for index in range(args.samples):
+                    sample = f"bro that was wild lol, we won round {index + 1} <@123456789012345678>"
+                    trials.append(await measure_trial(
+                        engine, sample, targets, settings.first_visible_soft_deadline_seconds,
+                        context=("The team barely won.",),
+                    ))
+                failures += sum(bool(trial.missing_targets) for trial in trials)
+                print(f"{count} targets | warmed attempts={len(trials)} complete={sum(not t.missing_targets for t in trials)}")
+                print("  First valid target:", latency_summary(t.first_ms for t in trials))
+                print("  All valid targets: ", latency_summary(t.all_ms for t in trials))
+                print("  Fast stage final:  ", latency_summary(t.fast_final_ms for t in trials))
+                print("  Quality completion:", latency_summary(t.quality_ms for t in trials if t.quality_targets))
+                print(f"  Soft deadline coverage: {sum(t.soft_targets for t in trials)}/{count * len(trials)}")
+                print(f"  Quality coverage: {sum(t.quality_targets for t in trials)}/{count * len(trials)}")
+                await engine.close()
+                if count != 8:
+                    engine = _engine(settings)
+            print("\nProvider-level results only; no Discord webhook or network delivery latency.")
+            return int(bool(failures))
+        except Exception as exc:
+            print(f"ERROR: {type(exc).__name__}")
+            return 1
+        finally:
+            await engine.close()
+
     if args.command == "realtime-test":
         targets = ["ko", "ar", "zh", "es", "pb", "de", "fr", "ru"]
         sample = "bro ain't no way he actually did that lmao 💀"
@@ -327,7 +379,7 @@ async def run(args: argparse.Namespace) -> int:
             print(f"FIRST-VISIBLE DEADLINE: {first_ms:.0f} ms • translated {visible_count}/{len(targets)} targets")
             for target in targets:
                 result = first_snapshot.get(target)
-                print(f"  {target}: {result.translated if result else '[pending original copy]'}")
+                print(f"  {target}: {result.translated if result and 'safety mirror' not in result.engine.lower() else '[not yet translated]'}")
 
             fast_final = await fast_job.final()
             fast_ms = (time.perf_counter() - started) * 1000.0
@@ -335,6 +387,7 @@ async def run(args: argparse.Namespace) -> int:
             engines = sorted({result.engine for result in fast_final.values()})
             print("  engines:", ", ".join(engines))
 
+            quality = {}
             if quality_task is not None:
                 quality = await quality_task
                 quality_ms = (time.perf_counter() - started) * 1000.0
@@ -343,7 +396,11 @@ async def run(args: argparse.Namespace) -> int:
                     if target in quality:
                         print(f"  {target}: {quality[target].translated}")
             print("\nThis benchmark measures the same hedged provider pipeline used by live rooms.")
-            return 0
+            from .benchmark import valid_targets
+            missing = set(targets) - (valid_targets(fast_final, targets) | valid_targets(quality, targets))
+            if missing:
+                print("Missing valid targets:", ", ".join(sorted(missing)))
+            return int(bool(missing))
         except Exception as exc:
             print(f"ERROR: {exc}")
             return 1
@@ -460,6 +517,8 @@ def main() -> None:
     sub.add_parser("pipeline-test", help="Benchmark the local FastMT + Qwen quality path")
     sub.add_parser("cloud-test", help="Verify configured Google/Gemini/DeepL API keys and latency")
     sub.add_parser("realtime-test", help="Benchmark the exact hedged cloud/local live-room pipeline")
+    perf = sub.add_parser("performance-test", help="Measure cold and warm 1/3/8-target provider latency and coverage")
+    perf.add_argument("--samples", type=int, choices=range(1, 101), default=20, metavar="1-100")
     sub.add_parser("qwen", help="Download the Qwen3.5 GGUF semantic/slang quality model")
     sub.add_parser("qwen-test", help="Start Qwen locally and run a slang-heavy EN -> KO smoke test")
     sub.add_parser("status", help="Show local Qwen GGUF model and runtime status")

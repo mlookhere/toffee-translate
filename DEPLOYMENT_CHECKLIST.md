@@ -48,6 +48,7 @@
 
 - [ ] `scripts\models.ps1 cloud-test` reports expected providers.
 - [ ] `scripts\models.ps1 realtime-test` completes without missing targets.
+- [ ] Run `scripts\models.ps1 performance-test --samples 20` with the live bot stopped; save cold observations, warm p50/p95 and target coverage for 1/3/8 targets. Record actual Discord delivery latency separately.
 - [ ] `FIRST_VISIBLE_SOFT_DEADLINE_SECONDS` is bounded (default 0.75).
 - [ ] `FIRST_VISIBLE_HARD_DEADLINE_SECONDS` is bounded (default 4.0).
 - [ ] Fast local hedge is warm at startup.
@@ -63,7 +64,7 @@
 - [ ] Normal message appears in all linked rooms quickly.
 - [ ] Slang/context message appears quickly and can improve in place.
 - [ ] Arbitrary-language input works in every channel.
-- [ ] Pending `Translating…` copy is edited rather than duplicated.
+- [ ] Unresolved destinations receive no foreign-language placeholder; valid results are delivered once, then refined in place.
 - [ ] No late FastMT result downgrades a quality result.
 - [ ] URLs/mentions/code/custom emoji survive translation.
 - [ ] External static and animated Nitro emoji render.
@@ -78,7 +79,7 @@
 - [ ] Restart the server/bot from cold.
 - [ ] Send a message while local FastMT/Qwen are warming.
 - [ ] With cloud configured, cloud first-pass keeps the room responsive.
-- [ ] With cloud disabled/unavailable, the linked original/pending copy appears instead of a long blank wait.
+- [ ] With cloud disabled/unavailable, unresolved destinations wait for valid translations; verify autonomous bounded retry without reposting the human original.
 - [ ] Later messages automatically use recovered/warmed engines.
 
 ## Service
