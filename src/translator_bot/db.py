@@ -232,6 +232,35 @@ class LocalStore:
                         REFERENCES translation_room_channels(guild_id, channel_id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS room_access_revisions (
+                    guild_id INTEGER PRIMARY KEY,
+                    revision INTEGER NOT NULL
+                );
+
+                CREATE TRIGGER IF NOT EXISTS room_access_revision_insert
+                    AFTER INSERT ON room_language_roles
+                    
+                    BEGIN
+                        INSERT INTO room_access_revisions(guild_id, revision) VALUES(NEW.guild_id,1)
+                        ON CONFLICT(guild_id) DO UPDATE SET revision=revision+1;
+                    END;
+
+                CREATE TRIGGER IF NOT EXISTS room_access_revision_delete
+                    AFTER DELETE ON room_language_roles
+                    
+                    BEGIN
+                        INSERT INTO room_access_revisions(guild_id, revision) VALUES(OLD.guild_id,1)
+                        ON CONFLICT(guild_id) DO UPDATE SET revision=revision+1;
+                    END;
+
+                CREATE TRIGGER IF NOT EXISTS room_access_revision_update
+                    AFTER UPDATE OF role_id ON room_language_roles
+                    WHEN OLD.role_id<>NEW.role_id
+                    BEGIN
+                        INSERT INTO room_access_revisions(guild_id, revision) VALUES(NEW.guild_id,1)
+                        ON CONFLICT(guild_id) DO UPDATE SET revision=revision+1;
+                    END;
+
                 CREATE TRIGGER IF NOT EXISTS room_language_role_invalidate
                     AFTER UPDATE OF language, enabled, room_id ON translation_room_channels
                     WHEN OLD.language<>NEW.language OR OLD.enabled<>NEW.enabled OR OLD.room_id<>NEW.room_id
@@ -551,18 +580,21 @@ class LocalStore:
         created_by: int | None, primary_language: str | None = None,
         *, expected_snapshot: RoomSetupSnapshot | None = None,
         self_service_role: tuple[int, int] | None = None,
+        expected_access_revision: int | None = None,
     ) -> TranslationRoom:
         """Apply a room configuration atomically, without moving existing members."""
         ids = [channel_id for channel_id, _ in destinations]
         if not ids or source_channel_id in ids or len(ids) != len(set(ids)):
             raise ValueError("Select distinct source and destination channels.")
         if self_service_role is not None and (
-            expected_snapshot is None or self_service_role[0] not in ids
+            expected_snapshot is None or expected_access_revision is None or self_service_role[0] not in ids
             or self_service_role[1] <= 0 or self_service_role[1] == guild_id
         ):
             raise ValueError("Self-service access requires a confirmed destination and a dedicated role.")
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if self_service_role is not None and self._room_access_revision(conn, guild_id) != expected_access_revision:
+                raise ValueError("Language access changed after preview. Run /setup again.")
             source = conn.execute(
                 "SELECT * FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
                 (guild_id, source_channel_id),
@@ -685,12 +717,28 @@ class LocalStore:
             ).fetchall()
         return [(row["channel_id"], row["language"], row["role_id"]) for row in rows]
 
+    @staticmethod
+    def _room_access_revision(conn: sqlite3.Connection, guild_id: int) -> int:
+        row = conn.execute("SELECT revision FROM room_access_revisions WHERE guild_id=?", (guild_id,)).fetchone()
+        return int(row["revision"]) if row else 0
+
+    def room_access_revision_sync(self, guild_id: int) -> int:
+        with self._connect() as conn:
+            return self._room_access_revision(conn, guild_id)
+
     def revoke_room_language_role_sync(self, guild_id: int, channel_id: int) -> bool:
         with self._connect() as conn:
-            return conn.execute(
+            changed = conn.execute(
                 "DELETE FROM room_language_roles WHERE guild_id=? AND channel_id=?",
                 (guild_id, channel_id),
             ).rowcount > 0
+            if not changed:
+                # Explicit revocation also invalidates any pending grant preview.
+                conn.execute(
+                    "INSERT INTO room_access_revisions(guild_id, revision) VALUES(?,1) "
+                    "ON CONFLICT(guild_id) DO UPDATE SET revision=revision+1", (guild_id,),
+                )
+            return changed
 
     def get_translation_room_for_channel_sync(self, guild_id: int, channel_id: int) -> TranslationRoom | None:
         with self._connect() as conn:
@@ -1700,11 +1748,12 @@ class StateStore:
         created_by: int | None, primary_language: str | None = None,
         *, expected_snapshot: RoomSetupSnapshot | None = None,
         self_service_role: tuple[int, int] | None = None,
+        expected_access_revision: int | None = None,
     ) -> TranslationRoom:
         room = await asyncio.to_thread(
             self.local.link_translation_channels_sync, guild_id, source_channel_id,
             destinations, created_by, primary_language, expected_snapshot=expected_snapshot,
-            self_service_role=self_service_role,
+            self_service_role=self_service_role, expected_access_revision=expected_access_revision,
         )
         for member in await self.list_translation_room_channels(room.room_id):
             self.room_cache.pop((guild_id, member.channel_id))
@@ -1712,6 +1761,9 @@ class StateStore:
 
     async def list_room_language_roles(self, guild_id: int, primary_id: int) -> list[tuple[int, str, int]]:
         return await asyncio.to_thread(self.local.list_room_language_roles_sync, guild_id, primary_id)
+
+    async def room_access_revision(self, guild_id: int) -> int:
+        return await asyncio.to_thread(self.local.room_access_revision_sync, guild_id)
 
     async def revoke_room_language_role(self, guild_id: int, channel_id: int) -> bool:
         return await asyncio.to_thread(self.local.revoke_room_language_role_sync, guild_id, channel_id)

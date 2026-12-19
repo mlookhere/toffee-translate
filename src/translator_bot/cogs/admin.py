@@ -499,7 +499,7 @@ async def _fresh_language_role(guild, role_id):
 
 class GuidedSetupView(discord.ui.View):
     def __init__(self, bot, interaction, primary_id, primary_language, destinations, snapshot, *, creation=None,
-                 self_service=False):
+                 self_service=False, access_revision=None):
         super().__init__(timeout=180)
         self.bot = bot
         self.requester_id = interaction.user.id
@@ -510,6 +510,7 @@ class GuidedSetupView(discord.ui.View):
         self.snapshot = snapshot
         self.creation = creation
         self.self_service = self_service
+        self.access_revision = access_revision
         self.finished = False
 
     async def interaction_check(self, interaction):
@@ -532,6 +533,9 @@ class GuidedSetupView(discord.ui.View):
         try:
             lock = _setup_locks.setdefault(self.guild_id, asyncio.Lock())
             async with lock:
+                if self.self_service and (self.access_revision is None or
+                        await self.bot.store.room_access_revision(self.guild_id) != self.access_revision):
+                    raise ValueError("Language access changed after preview. Run /setup again.")
                 destinations = list(self.destinations)
                 resolved = await _fresh_setup_channels(interaction.guild) if self.creation else None
                 snapshot, _, channels = await _setup_preview(
@@ -608,6 +612,7 @@ class GuidedSetupView(discord.ui.View):
                 if self.self_service:
                     _validate_self_service_scope(self.creation.role_id, resolved, channel_id)
                     options["self_service_role"] = (channel_id, self.creation.role_id)
+                    options["expected_access_revision"] = self.access_revision
                 await self.bot.store.link_translation_channels(
                     self.guild_id, self.primary_id, destinations,
                     self.requester_id, self.primary_language, expected_snapshot=self.snapshot, **options,
@@ -736,6 +741,7 @@ class AdminCog(commands.Cog):
                 raise ValueError("Choose create_language when selecting a new channel's language role.")
             if self_service and create_role is None:
                 raise ValueError("Self-service requires an explicitly selected dedicated language role.")
+            access_revision = await self.bot.store.room_access_revision(interaction.guild_id) if self_service else None
             destinations = _setup_destinations(primary.id, (
                 (destination, target), (destination2, target2), (destination3, target3),
             ), allow_empty=bool(new_code))
@@ -770,7 +776,7 @@ class AdminCog(commands.Cog):
             await interaction.edit_original_response(content="Could not inspect the server channels. Run /setup again.")
             return
         view = GuidedSetupView(self.bot, interaction, primary.id, code, destinations, snapshot,
-                               creation=creation, self_service=self_service)
+                               creation=creation, self_service=self_service, access_revision=access_revision)
         await interaction.edit_original_response(content=preview, view=view)
 
     @mirror.command(name="disable-role-access", description="Stop future self-service role changes for a channel")
@@ -787,7 +793,7 @@ class AdminCog(commands.Cog):
         async with lock:
             changed = await self.bot.store.revoke_room_language_role(interaction.guild_id, channel.id)
         message = ("Self-service access disabled. Existing role memberships and permissions are unchanged."
-                   if changed else "No self-service access is configured for that channel.")
+                   if changed else "No self-service access is configured for that channel. Pending authorization previews were invalidated.")
         await interaction.edit_original_response(content=message)
 
     @mirror.command(name="add", description="Link a channel into a bidirectional translated room")

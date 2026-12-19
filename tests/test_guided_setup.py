@@ -13,7 +13,7 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         self.bot = SimpleNamespace(
             guild_access_allowed=lambda _: True,
             store=SimpleNamespace(list_translation_rooms=AsyncMock(return_value=[]),
-                                  link_translation_channels=AsyncMock()),
+                                  link_translation_channels=AsyncMock(), room_access_revision=AsyncMock(return_value=0)),
             bridge_webhooks=SimpleNamespace(ensure_with_retry=AsyncMock()),
         )
         self.user = MagicMock(spec=discord.Member)
@@ -337,9 +337,10 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         guild, role = self.enable_role_creation()
         view = await self.role_creation_view(role)
         view.self_service = True
+        view.access_revision = 0
         await view.confirm.callback(self.interaction)
         self.bot.store.link_translation_channels.assert_awaited_once_with(
-            100, 1, [(4, "ko")], 10, "en", expected_snapshot=view.snapshot, self_service_role=(4, 50),
+            100, 1, [(4, "ko")], 10, "en", expected_snapshot=view.snapshot, self_service_role=(4, 50), expected_access_revision=0,
         )
         guild.create_text_channel.assert_awaited_once()
 
@@ -347,6 +348,7 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         guild, role = self.enable_role_creation()
         view = await self.role_creation_view(role)
         view.self_service = True
+        view.access_revision = 0
         self.channels[3].overwrites = {role: discord.PermissionOverwrite(view_channel=True)}
         await view.confirm.callback(self.interaction)
         guild.create_text_channel.assert_not_awaited()
@@ -357,9 +359,21 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         self.channels[1].nsfw = True
         view = await self.role_creation_view(role)
         view.self_service = True
+        view.access_revision = 0
         await view.confirm.callback(self.interaction)
         guild.create_text_channel.assert_not_awaited()
         self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_revoked_preview_cannot_create_or_restore_access(self):
+        guild, role = self.enable_role_creation()
+        view = await self.role_creation_view(role)
+        view.self_service = True
+        view.access_revision = 0
+        self.bot.store.room_access_revision.return_value = 1
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+        self.assertIn("Language access changed", self.interaction.edit_original_response.await_args.kwargs["content"])
 
 
 class SimpleNamespaceRole:
