@@ -1,0 +1,117 @@
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
+
+from translator_bot.cogs.admin import GuidedSetupView, _setup_destinations, _setup_preview
+from translator_bot.db import TranslationRoom, TranslationRoomChannel
+
+
+class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = SimpleNamespace(
+            guild_access_allowed=lambda _: True,
+            store=SimpleNamespace(list_translation_rooms=AsyncMock(return_value=[]),
+                                  link_translation_channels=AsyncMock()),
+            bridge_webhooks=SimpleNamespace(ensure_with_retry=AsyncMock()),
+        )
+        self.user = MagicMock(spec=discord.Member)
+        self.user.id = 10
+        self.user.guild_permissions = discord.Permissions(manage_guild=True)
+        self.member = object()
+        self.channels = {}
+        for channel_id in (1, 2, 3):
+            channel = MagicMock(spec=discord.TextChannel)
+            channel.id = channel_id
+            channel.permissions_for.return_value = discord.Permissions.all()
+            self.channels[channel_id] = channel
+        guild = SimpleNamespace(id=100, me=self.member, get_channel=self.channels.get)
+        self.interaction = SimpleNamespace(
+            guild=guild, guild_id=100, user=self.user,
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), edit_message=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+
+    async def preview(self):
+        return await _setup_preview(self.bot, self.interaction, 1, "en", [(2, "ko")])
+
+    async def view(self):
+        snapshot, _, _ = await self.preview()
+        return GuidedSetupView(self.bot, self.interaction, 1, "en", [(2, "ko")], snapshot)
+
+    def test_pairs_require_both_fields_and_distinct_channels(self):
+        for pairs in ([(self.channels[2], None)], [(None, "ko")],
+                      [(self.channels[1], "en")], [(self.channels[2], "ko"), (self.channels[2], "es")]):
+            with self.subTest(pairs=pairs), self.assertRaises(ValueError):
+                _setup_destinations(1, pairs)
+        self.assertEqual(_setup_destinations(1, [(self.channels[2], "ko"), (None, None)]), [(2, "ko")])
+
+    async def test_preview_is_read_only_and_preserves_existing_members(self):
+        self.bot.store.list_translation_rooms.return_value = [
+            (TranslationRoom(5, 100, 1), [TranslationRoomChannel(5, 100, 1, "en", True),
+                                         TranslationRoomChannel(5, 100, 3, "es")])
+        ]
+        _, preview, _ = await self.preview()
+        self.assertIn("<#3>", preview)
+        self.bot.store.link_translation_channels.assert_not_awaited()
+        self.bot.bridge_webhooks.ensure_with_retry.assert_not_awaited()
+
+    async def test_conflicting_room_rejected(self):
+        self.bot.store.list_translation_rooms.return_value = [
+            (TranslationRoom(9, 100, 2), [TranslationRoomChannel(9, 100, 2, "ko", True)])
+        ]
+        with self.assertRaisesRegex(ValueError, "another translation room"):
+            await self.preview()
+
+    async def test_missing_bot_permission_rejected(self):
+        self.channels[2].permissions_for.side_effect = lambda member: (
+            discord.Permissions(view_channel=True) if member is self.member else discord.Permissions.all()
+        )
+        with self.assertRaisesRegex(ValueError, "Manage Webhooks"):
+            await self.preview()
+
+    async def test_hidden_channel_rejected(self):
+        self.channels[2].permissions_for.side_effect = lambda member: (
+            discord.Permissions.none() if member is self.user else discord.Permissions.all()
+        )
+        with self.assertRaisesRegex(ValueError, "view every channel"):
+            await self.preview()
+
+    async def test_confirm_applies_once(self):
+        view = await self.view()
+        await view.confirm.callback(self.interaction)
+        await view.confirm.callback(self.interaction)
+        self.bot.store.link_translation_channels.assert_awaited_once_with(100, 1, [(2, "ko")], 10, "en")
+        self.assertEqual(self.bot.bridge_webhooks.ensure_with_retry.await_count, 2)
+
+    async def test_changed_permissions_after_preview_block_commit(self):
+        view = await self.view()
+        self.channels[2].permissions_for.return_value = discord.Permissions.none()
+        await view.confirm.callback(self.interaction)
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_changed_room_after_preview_blocks_commit(self):
+        view = await self.view()
+        self.bot.store.list_translation_rooms.return_value = [
+            (TranslationRoom(5, 100, 1), [TranslationRoomChannel(5, 100, 1, "en", True),
+                                         TranslationRoomChannel(5, 100, 3, "es")])
+        ]
+        await view.confirm.callback(self.interaction)
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_webhook_failure_does_not_link_partial_room(self):
+        view = await self.view()
+        self.bot.bridge_webhooks.ensure_with_retry.side_effect = [None, RuntimeError("failure")]
+        with patch("translator_bot.cogs.admin.log"):
+            await view.confirm.callback(self.interaction)
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_wrong_requester_and_cancel(self):
+        view = await self.view()
+        self.user.id = 20
+        self.assertFalse(await view.interaction_check(self.interaction))
+        self.user.id = 10
+        self.assertTrue(await view.interaction_check(self.interaction))
+        await view.cancel.callback(self.interaction)
+        self.bot.store.link_translation_channels.assert_not_awaited()

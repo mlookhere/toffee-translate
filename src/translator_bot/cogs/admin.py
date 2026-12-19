@@ -333,6 +333,131 @@ class MirrorLanguagePageView(_MirrorPickerBaseView):
         self.add_item(MirrorLanguagePageSelect(self, languages))
 
 
+def _setup_destinations(primary_id, pairs):
+    destinations = []
+    seen = {primary_id}
+    for channel, language in pairs:
+        if channel is None and language is None:
+            continue
+        code = supported_language(language) if language else None
+        if channel is None or not code:
+            raise ValueError("Choose both a destination channel and a valid language for every pair.")
+        if channel.id in seen:
+            raise ValueError("Choose distinct channels.")
+        seen.add(channel.id)
+        destinations.append((channel.id, code))
+    if not destinations:
+        raise ValueError("Choose at least one destination channel.")
+    return destinations
+
+
+async def _setup_preview(bot, interaction, primary_id, primary_language, destinations):
+    guild = interaction.guild
+    if guild is None or not _member_can_manage_guild(interaction):
+        raise ValueError("You need Manage Server to configure translation rooms.")
+    if not bot.guild_access_allowed(guild.id):
+        raise ValueError("ToffeeTranslate is unavailable in this server.")
+    # Read the current configuration, not the cached routing lookup.
+    rooms = await bot.store.list_translation_rooms(guild.id)
+    selected = {primary_id, *(channel_id for channel_id, _ in destinations)}
+    existing = next(((room, members) for room, members in rooms
+                     if any(member.channel_id == primary_id for member in members)), None)
+    if existing and existing[0].primary_channel_id != primary_id:
+        raise ValueError("Choose the existing room's primary channel.")
+    for room, members in rooms:
+        if (not existing or room.room_id != existing[0].room_id) and any(
+            member.channel_id in selected for member in members
+        ):
+            raise ValueError("A selected channel already belongs to another translation room.")
+    current = {member.channel_id: member.language for member in existing[1]} if existing else {}
+    proposed = {**current, primary_id: primary_language, **dict(destinations)}
+    channels = {}
+    for channel_id in proposed:
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            raise ValueError("A selected or existing room channel is no longer available.")
+        if not channel.permissions_for(interaction.user).view_channel:
+            raise ValueError("You must be able to view every channel in the resulting room.")
+        error = _room_channel_permission_error(bot, guild, channel)
+        if error:
+            raise ValueError(error)
+        channels[channel_id] = channel
+    snapshot = (existing[0].room_id if existing else None, tuple(sorted(current.items())))
+    lines = ["**Confirm translation room**", "Messages will be shared between all listed channels.",
+             "Check that their audiences are appropriate. Existing channel permissions will not be changed.", ""]
+    for channel_id, language in proposed.items():
+        label = " (primary)" if channel_id == primary_id else ""
+        lines.append(f"<#{channel_id}> — {language_name(language)}{label}")
+    preview = "\n".join(lines)
+    if len(preview) > 1900:
+        raise ValueError("The room is too large to preview safely with this setup command.")
+    return snapshot, preview, channels
+
+
+class GuidedSetupView(discord.ui.View):
+    def __init__(self, bot, interaction, primary_id, primary_language, destinations, snapshot):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.requester_id = interaction.user.id
+        self.guild_id = interaction.guild.id
+        self.primary_id = primary_id
+        self.primary_language = primary_language
+        self.destinations = destinations
+        self.snapshot = snapshot
+        self.finished = False
+
+    async def interaction_check(self, interaction):
+        if (interaction.user.id != self.requester_id or interaction.guild_id != self.guild_id
+                or not _member_can_manage_guild(interaction)
+                or not self.bot.guild_access_allowed(self.guild_id)):
+            await interaction.response.send_message("This setup is not available to you.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm setup", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished:
+            await interaction.response.send_message("This setup has already been handled.", ephemeral=True)
+            return
+        self.finished = True
+        await interaction.response.defer()
+        try:
+            snapshot, _, channels = await _setup_preview(
+                self.bot, interaction, self.primary_id, self.primary_language, self.destinations
+            )
+            if snapshot != self.snapshot:
+                raise ValueError("The room changed after preview. Run /setup again.")
+            for channel_id in (self.primary_id, *(item[0] for item in self.destinations)):
+                await self.bot.bridge_webhooks.ensure_with_retry(channels[channel_id])
+            snapshot, _, _ = await _setup_preview(
+                self.bot, interaction, self.primary_id, self.primary_language, self.destinations
+            )
+            if snapshot != self.snapshot:
+                raise ValueError("The room changed after preview. Run /setup again.")
+            await self.bot.store.link_translation_channels(
+                self.guild_id, self.primary_id, self.destinations,
+                self.requester_id, self.primary_language,
+            )
+            result = "Translation room configured. Existing unselected channels and permissions were preserved."
+        except ValueError as exc:
+            result = str(exc)
+        except (discord.HTTPException, RuntimeError):
+            log.exception("Guided room setup failed for guild %s", self.guild_id)
+            result = "Could not prepare the room. No new room links were saved. Run /setup to retry."
+        finally:
+            self.stop()
+        await interaction.edit_original_response(content=result, view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished:
+            await interaction.response.send_message("This setup has already been handled.", ephemeral=True)
+            return
+        self.finished = True
+        self.stop()
+        await interaction.response.edit_message(content="Setup cancelled. No room changes were made.", view=None)
+
+
 class AdminCog(commands.Cog):
     autotranslate = app_commands.Group(name="autotranslate", description="Configure legacy same-channel passive translation")
     mirror = app_commands.Group(name="mirror", description="Configure bidirectional multilingual translation rooms")
@@ -397,6 +522,34 @@ class AdminCog(commands.Cog):
             source_channel_id=message.channel.id,
         )
         await interaction.response.send_message(intro, view=view, ephemeral=True)
+
+    @app_commands.command(name="setup", description="Preview and configure a multilingual room")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.autocomplete(primary_language=language_autocomplete, target=language_autocomplete,
+                               target2=language_autocomplete, target3=language_autocomplete)
+    async def guided_setup(
+        self, interaction: discord.Interaction, primary: discord.TextChannel,
+        primary_language: str, destination: discord.TextChannel, target: str,
+        destination2: discord.TextChannel | None = None, target2: str | None = None,
+        destination3: discord.TextChannel | None = None, target3: str | None = None,
+    ) -> None:
+        if not await self._require_manage_guild(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            code = supported_language(primary_language)
+            if not code:
+                raise ValueError("Choose a valid primary language.")
+            destinations = _setup_destinations(primary.id, (
+                (destination, target), (destination2, target2), (destination3, target3),
+            ))
+            snapshot, preview, _ = await _setup_preview(self.bot, interaction, primary.id, code, destinations)
+        except ValueError as exc:
+            await interaction.edit_original_response(content=str(exc))
+            return
+        view = GuidedSetupView(self.bot, interaction, primary.id, code, destinations, snapshot)
+        await interaction.edit_original_response(content=preview, view=view)
 
     @mirror.command(name="add", description="Link a channel into a bidirectional translated room")
     @app_commands.default_permissions(manage_guild=True)
