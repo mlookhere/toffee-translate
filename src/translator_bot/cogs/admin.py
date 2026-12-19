@@ -91,7 +91,7 @@ async def _configure_room_link(
     if destination_room is not None and (source_room is None or destination_room.room_id != source_room.room_id):
         raise ValueError("The destination channel already belongs to another translation room.")
     if source_room is not None and destination_channel_id == source_room.primary_channel_id:
-        raise ValueError("The General/English primary channel cannot be selected as a translated destination.")
+        raise ValueError("The primary channel cannot be selected as a translated destination.")
 
     for channel in (source, destination):
         permission_error = _room_channel_permission_error(bot, guild, channel)
@@ -117,7 +117,7 @@ async def _configure_room_link(
     destination_member = next((member for member in members if member.channel_id == destination_channel_id), None)
     target = destination_member.language if destination_member else target_language
     return (
-        f"✅ Translation room updated. General/primary: <#{room.primary_channel_id}> (**English display + fallback**).\n"
+        f"✅ Translation room updated. General/primary: <#{room.primary_channel_id}> (**{language_name(room.primary_language)} display + fallback**).\n"
         f"Linked: <#{destination_channel_id}> (**{language_name(target)} display**).\n"
         "Messages, replies, images, GIF links, stickers, and attachments now flow in both directions. "
         "Each message is detected independently; the channel language is only a display target and ambiguity fallback."
@@ -381,7 +381,7 @@ class AdminCog(commands.Cog):
         if current_room:
             intro = (
                 f"{message.channel.mention} is already in translation room **#{current_room.room_id}**, whose primary "
-                f"channel is <#{current_room.primary_channel_id}> (**General / English display**).\n\n"
+                f"channel is <#{current_room.primary_channel_id}> (**{language_name(current_room.primary_language)} display**).\n\n"
                 "Choose the language of the **new channel** you want to add:"
             )
         else:
@@ -401,7 +401,7 @@ class AdminCog(commands.Cog):
     @mirror.command(name="add", description="Link a channel into a bidirectional translated room")
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.describe(
-        source="General/English primary or any channel already in the room",
+        source="Primary channel or any channel already in the room",
         destination="Channel to add to the room",
         target="Language users should read in the destination channel",
     )
@@ -441,7 +441,7 @@ class AdminCog(commands.Cog):
         result = await self.bot.store.remove_translation_room_channel(interaction.guild_id, channel.id)
         if result == "primary":
             await interaction.response.send_message(
-                "That is the General/English primary channel. Use `/mirror delete-room` if you want to remove the whole room.",
+                "That is the primary channel. Use `/mirror delete-room` if you want to remove the whole room.",
                 ephemeral=True,
             )
         elif result == "missing":
@@ -460,7 +460,7 @@ class AdminCog(commands.Cog):
             ephemeral=True,
         )
 
-    @mirror.command(name="language", description="Change the language of a linked non-primary channel")
+    @mirror.command(name="language", description="Change the language of any linked channel")
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.autocomplete(target=language_autocomplete)
     async def mirror_language(self, interaction: discord.Interaction, channel: discord.TextChannel, target: str) -> None:
@@ -469,12 +469,6 @@ class AdminCog(commands.Cog):
         room = await self.bot.store.get_translation_room_for_channel(interaction.guild_id, channel.id)
         if room is None:
             await interaction.response.send_message("That channel is not part of a translation room.", ephemeral=True)
-            return
-        if room.primary_channel_id == channel.id:
-            await interaction.response.send_message(
-                "The primary room is intentionally **English display/fallback**, but users may type any language there.",
-                ephemeral=True,
-            )
             return
         target_code = supported_language(target)
         if not target_code:

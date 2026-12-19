@@ -506,39 +506,64 @@ class LocalStore:
     # ---- Translation rooms ---------------------------------------------------------
 
     def link_translation_channel_sync(
-        self,
-        guild_id: int,
-        source_channel_id: int,
-        destination_channel_id: int,
-        destination_language: str,
-        created_by: int | None,
-        primary_language: str = "en",
+        self, guild_id: int, source_channel_id: int, destination_channel_id: int,
+        destination_language: str, created_by: int | None, primary_language: str | None = None,
     ) -> TranslationRoom:
-        if source_channel_id == destination_channel_id:
-            raise ValueError("Source and destination channels must be different.")
+        return self.link_translation_channels_sync(
+            guild_id, source_channel_id, [(destination_channel_id, destination_language)],
+            created_by, primary_language,
+        )
 
+    def link_translation_channels_sync(
+        self, guild_id: int, source_channel_id: int, destinations: list[tuple[int, str]],
+        created_by: int | None, primary_language: str | None = None,
+    ) -> TranslationRoom:
+        """Apply a room configuration atomically, without moving existing members."""
+        ids = [channel_id for channel_id, _ in destinations]
+        if not ids or source_channel_id in ids or len(ids) != len(set(ids)):
+            raise ValueError("Select distinct source and destination channels.")
         with self._connect() as conn:
-            source_membership = conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            source = conn.execute(
                 "SELECT * FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
                 (guild_id, source_channel_id),
             ).fetchone()
-            destination_membership = conn.execute(
-                "SELECT * FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
-                (guild_id, destination_channel_id),
-            ).fetchone()
-
-            if source_membership:
-                room_id = int(source_membership["room_id"])
+            memberships = [
+                conn.execute(
+                    "SELECT * FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                    (guild_id, channel_id),
+                ).fetchone() for channel_id in ids
+            ]
+            for member in memberships:
+                if member is None:
+                    continue
+                if source is None or member["room_id"] != source["room_id"]:
+                    raise ValueError("A destination channel already belongs to another translation room.")
+                if member["is_primary"]:
+                    raise ValueError("The primary channel cannot be re-added as a destination.")
+            if source is not None:
+                room_id = int(source["room_id"])
+                if primary_language is not None:
+                    if not source["is_primary"]:
+                        raise ValueError("Select the existing primary channel to change its language.")
+                    if source["language"] != primary_language:
+                        conn.execute(
+                            "UPDATE translation_rooms SET primary_language=?, updated_at=? WHERE room_id=?",
+                            (primary_language, _now(), room_id),
+                        )
+                        conn.execute(
+                            "UPDATE translation_room_channels SET language=?, updated_at=? WHERE guild_id=? AND channel_id=?",
+                            (primary_language, _now(), guild_id, source_channel_id),
+                        )
             else:
-                if destination_membership:
-                    raise ValueError("The destination channel already belongs to another translation room.")
+                language = primary_language or "en"
                 cur = conn.execute(
                     """
                     INSERT INTO translation_rooms(
                         guild_id, primary_channel_id, primary_language, enabled, created_by, updated_at
                     ) VALUES(?,?,?,?,?,?)
                     """,
-                    (guild_id, source_channel_id, primary_language, 1, created_by, _now()),
+                    (guild_id, source_channel_id, language, 1, created_by, _now()),
                 )
                 room_id = int(cur.lastrowid)
                 conn.execute(
@@ -547,25 +572,18 @@ class LocalStore:
                         room_id, guild_id, channel_id, language, is_primary, enabled, updated_at
                     ) VALUES(?,?,?,?,1,1,?)
                     """,
-                    (room_id, guild_id, source_channel_id, primary_language, _now()),
+                    (room_id, guild_id, source_channel_id, language, _now()),
                 )
-
-            if destination_membership and int(destination_membership["room_id"]) != room_id:
-                raise ValueError("The destination channel already belongs to another translation room.")
-            if destination_membership and bool(destination_membership["is_primary"]):
-                raise ValueError("The English primary channel cannot be re-added as a translated destination.")
-
-            conn.execute(
+            conn.executemany(
                 """
                 INSERT INTO translation_room_channels(
                     room_id, guild_id, channel_id, language, is_primary, enabled, updated_at
                 ) VALUES(?,?,?,?,0,1,?)
                 ON CONFLICT(guild_id, channel_id) DO UPDATE SET
-                    language=excluded.language,
-                    enabled=1,
-                    updated_at=excluded.updated_at
+                    language=excluded.language, enabled=1, updated_at=excluded.updated_at
+                WHERE translation_room_channels.language<>excluded.language OR translation_room_channels.enabled<>1
                 """,
-                (room_id, guild_id, destination_channel_id, destination_language, _now()),
+                [(room_id, guild_id, channel_id, language, _now()) for channel_id, language in destinations],
             )
             row = conn.execute("SELECT * FROM translation_rooms WHERE room_id=?", (room_id,)).fetchone()
         assert row is not None
@@ -645,13 +663,18 @@ class LocalStore:
     def set_translation_room_channel_language_sync(self, guild_id: int, channel_id: int, language: str) -> bool:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT is_primary FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
+                "SELECT room_id, is_primary, language FROM translation_room_channels WHERE guild_id=? AND channel_id=?",
                 (guild_id, channel_id),
             ).fetchone()
             if not row:
                 return False
-            if bool(row["is_primary"]):
-                language = "en"
+            if row["language"] == language:
+                return True
+            if row["is_primary"]:
+                conn.execute(
+                    "UPDATE translation_rooms SET primary_language=?, updated_at=? WHERE room_id=?",
+                    (language, _now(), row["room_id"]),
+                )
             conn.execute(
                 """
                 UPDATE translation_room_channels SET language=?, updated_at=?
@@ -1558,24 +1581,24 @@ class StateStore:
         self.channel_cache.set((guild_id, channel_id), False)
 
     async def link_translation_channel(
-        self,
-        guild_id: int,
-        source_channel_id: int,
-        destination_channel_id: int,
-        destination_language: str,
-        created_by: int | None,
+        self, guild_id: int, source_channel_id: int, destination_channel_id: int,
+        destination_language: str, created_by: int | None, primary_language: str | None = None,
+    ) -> TranslationRoom:
+        return await self.link_translation_channels(
+            guild_id, source_channel_id, [(destination_channel_id, destination_language)],
+            created_by, primary_language,
+        )
+
+    async def link_translation_channels(
+        self, guild_id: int, source_channel_id: int, destinations: list[tuple[int, str]],
+        created_by: int | None, primary_language: str | None = None,
     ) -> TranslationRoom:
         room = await asyncio.to_thread(
-            self.local.link_translation_channel_sync,
-            guild_id,
-            source_channel_id,
-            destination_channel_id,
-            destination_language,
-            created_by,
-            "en",
+            self.local.link_translation_channels_sync, guild_id, source_channel_id,
+            destinations, created_by, primary_language,
         )
-        self.room_cache.pop((guild_id, source_channel_id))
-        self.room_cache.pop((guild_id, destination_channel_id))
+        for member in await self.list_translation_room_channels(room.room_id):
+            self.room_cache.pop((guild_id, member.channel_id))
         return room
 
     async def get_translation_room_for_channel(self, guild_id: int, channel_id: int) -> TranslationRoom | None:
@@ -1605,9 +1628,13 @@ class StateStore:
         return await asyncio.to_thread(self.local.list_translation_rooms_sync, guild_id)
 
     async def set_translation_room_channel_language(self, guild_id: int, channel_id: int, language: str) -> bool:
+        room = await self.get_translation_room_for_channel(guild_id, channel_id)
         result = await asyncio.to_thread(
             self.local.set_translation_room_channel_language_sync, guild_id, channel_id, language
         )
+        if room:
+            for member in await self.list_translation_room_channels(room.room_id):
+                self.room_cache.pop((guild_id, member.channel_id))
         self.room_cache.pop((guild_id, channel_id))
         return result
 

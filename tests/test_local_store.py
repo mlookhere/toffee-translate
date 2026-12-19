@@ -178,6 +178,49 @@ class LocalStoreTests(unittest.TestCase):
             self.assertEqual(store.list_pending_room_edits_sync(), [(1, 10, 100)])
             self.assertFalse(store.pending_room_edit_scope_matches_sync(1, 10, 100))
 
+    def test_setup_links_multiple_languages_atomically_and_preserves_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            room = store.link_translation_channels_sync(1, 10, [(20, "en"), (30, "es")], 99, "ko")
+            self.assertEqual(room.primary_language, "ko")
+            self.assertEqual({m.channel_id: m.language for m in store.list_translation_room_channels_sync(room.room_id)},
+                             {10: "ko", 20: "en", 30: "es"})
+            self.assertEqual(store.link_translation_channel_sync(1, 20, 40, "zh", 99).primary_language, "ko")
+            self.assertTrue(store.set_translation_room_channel_language_sync(1, 10, "ja"))
+            self.assertEqual(store.get_translation_room_for_channel_sync(1, 40).primary_language, "ja")
+            self.assertTrue(store.room_route_active_sync(1, 20, 10, room.room_id, "ja"))
+            self.assertFalse(store.room_route_active_sync(1, 20, 10, room.room_id, "ko"))
+
+    def test_setup_conflict_never_partially_links_or_changes_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            other = store.link_translation_channel_sync(1, 30, 40, "es", 99)
+            with self.assertRaises(ValueError):
+                store.link_translation_channels_sync(1, 10, [(50, "fr"), (40, "ja")], 99, "zh")
+            self.assertIsNone(store.get_translation_room_for_channel_sync(1, 50))
+            self.assertEqual(store.get_translation_room_sync(room.room_id).primary_language, "en")
+            self.assertEqual(store.get_translation_room_for_channel_sync(1, 40).room_id, other.room_id)
+            with self.assertRaises(ValueError):
+                store.link_translation_channels_sync(1, 10, [(20, "ko"), (20, "es")], 99)
+
+    def test_repeat_setup_does_not_invalidate_existing_outbox_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalStore(Path(tmp) / "state.sqlite3")
+            store.initialize_sync()
+            room = store.link_translation_channels_sync(1, 10, [(20, "ko"), (30, "es")], 99, "zh")
+            store.enqueue_room_deliveries_sync(1, 10, 100)
+            self.assertEqual(store.link_translation_channels_sync(
+                1, 10, [(20, "ko"), (30, "es")], 99, "zh",
+            ).room_id, room.room_id)
+            claim = store.claim_room_delivery_sync(1, 20, 0)
+            self.assertIsNotNone(claim)
+            self.assertTrue(store.room_delivery_scope_active_sync(claim))
+            self.assertEqual(store.set_translation_room_channel_language_sync(1, 10, "zh"), True)
+            self.assertTrue(store.room_delivery_scope_active_sync(claim))
+
 
 if __name__ == "__main__":
     unittest.main()
