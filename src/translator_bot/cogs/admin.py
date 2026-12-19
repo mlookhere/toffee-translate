@@ -4,13 +4,16 @@ import asyncio
 import logging
 import sqlite3
 from dataclasses import dataclass
-from weakref import WeakValueDictionary
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from ..db import ChannelRule, GuildSettings, room_setup_snapshot
+from ..room_access import (
+    _setup_locks, _overwrite_signature, _permission_signature,
+    _validate_self_service_scope, _fresh_setup_channels, _visibility_overwrites,
+)
 from ..discord_utils import language_autocomplete, parse_targets, source_language_autocomplete
 from ..languages import (
     LANGUAGES,
@@ -414,18 +417,6 @@ class SetupChannelCreation:
     new_overwrites: tuple = ()
 
 
-_setup_locks = WeakValueDictionary()
-
-
-def _overwrite_signature(channel):
-    return _permission_signature(channel.overwrites)
-
-
-def _permission_signature(overwrites):
-    return tuple(sorted((target.id, *(value.value for value in overwrite.pair()))
-                        for target, overwrite in overwrites.items()))
-
-
 def _creation_context(interaction, primary, channels):
     guild = interaction.guild
     if not isinstance(primary, discord.TextChannel):
@@ -465,11 +456,7 @@ def _language_role_overwrites(interaction, primary, category, role):
             raise ValueError("The language role must be below both your and the bot's highest roles.")
     if not interaction.user.guild_permissions.administrator and role.id not in {r.id for r in interaction.user.roles}:
         raise ValueError("You must already hold the selected language role or be an administrator.")
-    return {
-        guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        role: discord.PermissionOverwrite(view_channel=True),
-        guild.me: discord.PermissionOverwrite(view_channel=True),
-    }
+    return _visibility_overwrites(guild, role, guild.me)
 
 
 def _creation_plan(interaction, primary_id, language, snapshot, channels, *, role=None):
@@ -498,22 +485,11 @@ def _creation_plan(interaction, primary_id, language, snapshot, channels, *, rol
                                 role_id=role.id if role else None, new_overwrites=restricted)
 
 
-def _validate_self_service_scope(role_id, channels, allowed_channel_id=None):
-    # A zero-permission role can still grant access through channel overwrites.
-    for channel in channels.values():
-        if channel.id != allowed_channel_id and any(target.id == role_id for target in channel.overwrites):
-            raise ValueError("Self-service requires a dedicated role with no access rules in other channels.")
-
-
 async def _fresh_language_role(guild, role_id):
     role = next((role for role in await guild.fetch_roles() if role.id == role_id), None)
     if role is None:
         raise ValueError("The selected language role no longer exists.")
     return role
-
-
-async def _fresh_setup_channels(guild):
-    return {channel.id: channel for channel in await guild.fetch_channels()}
 
 
 class GuidedSetupView(discord.ui.View):
