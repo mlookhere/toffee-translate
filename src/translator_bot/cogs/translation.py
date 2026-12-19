@@ -16,7 +16,7 @@ from ..discord_utils import (
 )
 from ..languages import language_name, normalize_language, resolve_user_target
 from ..room_presentation import profile_link, room_author_name, room_message_text
-from ..translator import TranslationError
+from ..errors import TranslationError
 
 log = logging.getLogger(__name__)
 

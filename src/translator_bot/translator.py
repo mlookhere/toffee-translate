@@ -15,6 +15,7 @@ import argostranslate.translate
 from lingua import LanguageDetectorBuilder
 
 from .cache import TTLCache
+from .errors import TranslationError
 from .cloud import CloudProviderHub, CloudTranslationError
 from .fastmt import CTranslate2FastMT, FastMTError, FastMTUnavailable
 from .languages import m2m100_code, normalize_language, supported_language
@@ -24,10 +25,6 @@ from .text_utils import (
 from .qwen import QwenError, QwenLocalTranslator
 
 log = logging.getLogger(__name__)
-
-
-class TranslationError(RuntimeError):
-    pass
 
 
 class ModelUnavailable(TranslationError):
