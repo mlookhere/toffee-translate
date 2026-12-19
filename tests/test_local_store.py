@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from translator_bot.db import (
     BridgeWebhook,
@@ -94,6 +95,56 @@ class LocalStoreTests(unittest.TestCase):
             self.assertEqual(room.primary_channel_id, 100)
             members = store.list_translation_room_channels_sync(room.room_id)
             self.assertEqual({m.channel_id: m.language for m in members}, {100: "en", 200: "ko", 300: "es"})
+            store.set_translation_room_channel_language_sync(1, 200, "ja")
+            store.remove_translation_room_channel_sync(1, 300)
+            store.set_developer_control_sync(1, "paused", 99)
+            store.upsert_user_sync(UserSettings(99, "zh", True))
+            reopened = LocalStore(path)
+            reopened.initialize_sync()
+            members = reopened.list_translation_room_channels_sync(room.room_id)
+            self.assertEqual({m.channel_id: m.language for m in members}, {100: "en", 200: "ja"})
+            self.assertEqual(reopened.list_developer_controls_sync(), {1: "paused"})
+            self.assertEqual(reopened.get_user_sync(99).preferred_language, "zh")
+            self.assertTrue(reopened.get_user_sync(99).opt_out)
+            reopened.delete_translation_room_for_channel_sync(1, 100)
+            reopened.initialize_sync()
+            self.assertIsNone(reopened.get_translation_room_for_channel_sync(1, 100))
+
+    def test_existing_room_schema_never_replays_legacy_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            with closing(sqlite3.connect(path)) as conn, conn:
+                # Simulate an already-upgraded database from before the marker.
+                conn.execute("DROP TABLE schema_migrations")
+                conn.execute("CREATE TABLE channel_mirrors (guild_id, source_channel_id, destination_channel_id, target_language, enabled, created_by)")
+                conn.execute("INSERT INTO channel_mirrors VALUES(1, 100, 200, 'ko', 1, 99)")
+            store.initialize_sync()
+            self.assertIsNone(store.get_translation_room_for_channel_sync(1, 100))
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM channel_mirrors").fetchone()[0], 1)
+
+    def test_failed_initial_migration_rolls_back_schema_and_can_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("CREATE TABLE channel_mirrors (guild_id, source_channel_id, destination_channel_id, target_language, enabled, created_by)")
+                conn.execute("INSERT INTO channel_mirrors VALUES(1, 100, 200, 'ko', 1, 99)")
+            store = LocalStore(path)
+            migrate = store._migrate_legacy_channel_mirrors
+
+            def interrupted(conn):
+                migrate(conn)
+                raise RuntimeError("interrupted migration")
+
+            with patch.object(store, "_migrate_legacy_channel_mirrors", side_effect=interrupted):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    store.initialize_sync()
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='translation_rooms'").fetchone())
+            store.initialize_sync()
+            self.assertIsNotNone(store.get_translation_room_for_channel_sync(1, 200))
 
     def test_pending_room_deletion_survives_restart_until_atomic_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,6 +196,21 @@ class LocalStoreTests(unittest.TestCase):
             other = store.link_translation_channel_sync(1, 30, 20, "es", 99)
             self.assertFalse(store.room_route_active_sync(1, 10, 20, room.room_id, "es"))
             self.assertTrue(store.room_route_active_sync(1, 30, 20, other.room_id, "es"))
+
+    def test_persisted_service_restrictions_block_live_route_across_store_instances(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            store = LocalStore(path)
+            store.initialize_sync()
+            room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
+            other = store.link_translation_channel_sync(2, 30, 40, "ko", 99)
+            route = (1, 10, 20, room.room_id, "ko")
+            for status in ("paused", "banned"):
+                LocalStore(path).set_developer_control_sync(1, status, 99)
+                self.assertFalse(store.room_route_active_sync(*route))
+                self.assertTrue(store.room_route_active_sync(2, 30, 40, other.room_id, "ko"))
+            LocalStore(path).set_developer_control_sync(1, "active", 99)
+            self.assertTrue(store.room_route_active_sync(*route))
 
     def test_pending_edit_scope_rejects_topology_changes_and_accepts_new_edit(self):
         with tempfile.TemporaryDirectory() as tmp:

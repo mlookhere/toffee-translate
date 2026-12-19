@@ -179,12 +179,15 @@ Before production:
 .\scripts\self-check.ps1
 ```
 
-Inside Discord:
+Inside Discord, service developers (application owner or `OWNER_IDS`) can run:
 
 ```text
 /health
 /performance
+/models list
 ```
+
+These commands expose global engine/provider diagnostics and are not available to customer server administrators. `/stats` remains a per-server usage view for users with Manage Server.
 
 `realtime-test` measures the actual first-visible race on the VPS instead of relying on synthetic estimates.
 
@@ -223,7 +226,7 @@ Not persisted:
 - conversation history used for translation context
 - cloud prompts/responses
 
-The bot cannot control provider-side processing. Read `CLOUD_PRIVACY_AND_TERMS.md` before enabling any cloud provider.
+Application logging removes configured credentials, webhook URL tokens, raw exception messages and provider error bodies before queueing records. Diagnostic locations, error types and HTTP codes remain available. Managed Qwen child stdout/stderr is discarded to avoid persisting prompts or outputs; known Discord/cloud credentials are excluded from its environment. Historical logs and externally managed runtimes remain separate; restrict access to them and never upload them without review. `.env` and generated `.env.*` backups are secret and ignored by Git; only `.env.example` is tracked. Keep backups and SQLite in a service-private location. The bot cannot control provider-side processing. Read `CLOUD_PRIVACY_AND_TERMS.md` before enabling any cloud provider.
 
 ## Permissions
 
@@ -274,11 +277,11 @@ Run `/developer` from an account listed in `OWNER_IDS` (your Discord account ID)
 
 **Remove bot** leaves a server but permits reinviting; **Ban** saves a durable block and leaves the server, and any future join is automatically rejected. **Pause** disables translation/service in the server without leaving it. Removing or banning does not erase saved channel configuration, message links or prior usage data. The bot can only leave servers where its bot account is installed; it cannot remove a separate user-installed Discord application integration.
 
-The panel is a private Discord interaction, not a separately hosted website. You do not need a new database or environment variable: `OWNER_IDS` already exists; setting it explicitly is recommended. The bot must be running to access the panel.
+The panel is a private Discord interaction, not a separately hosted website. Stale controls require a refresh, even if the server status changed and then returned to its previous value; an interrupted status write finishes before releasing the server lock; removal audit entries distinguish attempts from confirmed or unconfirmed Discord results. A confirmed ban remains durable even if leaving Discord fails; automatic retry continues. You do not need a new database or environment variable: `OWNER_IDS` already exists; setting it explicitly is recommended. The bot must be running to access the panel.
 
 ### Guided room setup (PR #16, unreleased)
 
-Use `/setup` with `primary` and `primary_language`, then up to three existing destination/target pairs. Optionally set `create_language` to create one additional language channel after the private preview is confirmed. Creation requires Manage Channels for both the requester and bot and a primary with category-synced or default access. New channels use deterministic `toffee-<language>-<primary-id>` names, the primary category and age restriction; no existing permissions are edited. If creation succeeds but linking fails, explicitly select the resulting channel on retry. Existing installations need no re-linking. Review all channel audiences before confirming.
+Use `/setup` with `primary` and `primary_language`, then up to three existing destination/target pairs. Optionally set `create_language` to create one additional language channel after the private preview is confirmed. Creation requires Manage Channels for both the requester and bot and a primary with category-synced or default access. New channels use deterministic `toffee-<language>-<primary-id>` names, the primary category and age restriction; no existing permissions are edited. If creation succeeds but linking fails, explicitly select the resulting channel on retry. Existing installations need no re-linking. Review all channel audiences before confirming. Setup re-fetches current Discord roles, members and channel access before preparing webhooks and again before committing; queued room/configuration changes revalidate current administrator access.
 
 Optionally select `create_role` with `create_language` to limit the new channel's visibility to an existing language-only role, the bot and Discord administrators/owner. This requires Manage Roles for both the requester and bot and a public primary without custom access rules. The role must be unmanaged, have no server permissions, and sit below both operators' highest roles (server owner excepted). Existing channels and role memberships are never changed by this option. Linked channels still share conversation content; visibility is not a separate private conversation.
 

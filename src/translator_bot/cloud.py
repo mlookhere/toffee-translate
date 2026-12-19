@@ -221,7 +221,7 @@ class GoogleNMTProvider(_HttpProvider):
                         if response.status in {401, 403}:
                             self.breaker.failure(severe=True)
                         raise CloudProviderUnavailable(
-                            f"{provider_name} returned HTTP {response.status}: {body[:220]}"
+                            f"{provider_name} returned HTTP {response.status}."
                         )
                     data = json.loads(body)
                     items = data.get("data", {}).get("translations", [])
@@ -235,7 +235,7 @@ class GoogleNMTProvider(_HttpProvider):
                 raise CloudProviderTimedOut(f"{provider_name} timed out.") from exc
             except aiohttp.ClientError as exc:
                 self.breaker.failure()
-                raise CloudProviderUnavailable(f"{provider_name} network error: {exc}") from exc
+                raise CloudProviderUnavailable(f"{provider_name} network error ({type(exc).__name__}).") from exc
 
     async def translate_one(self, text: str, source: str, target: str) -> str:
         return await self._translate_with_model(
@@ -430,7 +430,7 @@ class DeepLProvider(_HttpProvider):
                         # Only authentication/quota failures should trip the provider-wide circuit.
                         if response.status in {401, 403, 456}:
                             self.breaker.failure(severe=True)
-                        raise CloudProviderUnavailable(f"DeepL returned HTTP {response.status}: {body[:220]}")
+                        raise CloudProviderUnavailable(f"DeepL returned HTTP {response.status}.")
                     data = json.loads(body)
                     items = data.get("translations", [])
                     if not items or not items[0].get("text"):
@@ -443,7 +443,7 @@ class DeepLProvider(_HttpProvider):
                 raise CloudProviderTimedOut("DeepL timed out.") from exc
             except aiohttp.ClientError as exc:
                 self.breaker.failure()
-                raise CloudProviderUnavailable(f"DeepL network error: {exc}") from exc
+                raise CloudProviderUnavailable(f"DeepL network error ({type(exc).__name__}).") from exc
 
     async def translate_many(
         self, text: str, source: str, targets: Sequence[str], *, context: str = ""
@@ -624,7 +624,7 @@ class GeminiQualityProvider(_HttpProvider):
                     # are provider-wide and should open the circuit quickly.
                     if response.status in {401, 403}:
                         self.breaker.failure(severe=True)
-                    raise CloudProviderUnavailable(f"Gemini returned HTTP {response.status}: {body[:300]}")
+                    raise CloudProviderUnavailable(f"Gemini returned HTTP {response.status}.")
                 data = json.loads(body)
                 raw = self._extract_text(data)
                 if not raw:
@@ -646,10 +646,10 @@ class GeminiQualityProvider(_HttpProvider):
             raise CloudProviderTimedOut("Gemini quality translation timed out.") from exc
         except json.JSONDecodeError as exc:
             self.breaker.failure()
-            raise CloudProviderUnavailable(f"Gemini returned invalid structured JSON: {exc}") from exc
+            raise CloudProviderUnavailable(f"Gemini returned invalid structured JSON.") from exc
         except aiohttp.ClientError as exc:
             self.breaker.failure()
-            raise CloudProviderUnavailable(f"Gemini network error: {exc}") from exc
+            raise CloudProviderUnavailable(f"Gemini network error ({type(exc).__name__}).") from exc
 
     async def status(self) -> CloudProviderStatus:
         if not self.configured:

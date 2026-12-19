@@ -1,12 +1,70 @@
 from __future__ import annotations
 
 import atexit
+import copy
+import re
+import traceback
+from urllib.parse import quote, quote_plus
 import logging
 import queue
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
 
 _listener: QueueListener | None = None
+
+_WEBHOOK = re.compile(r"(/webhooks/\d+/)[^/\s?#\"']+", re.IGNORECASE)
+_QUERY_SECRET = re.compile(r"([?&](?:key|api_key|token|access_token)=)[^&\s\"'<>]+", re.IGNORECASE)
+_AUTH = re.compile(r"((?:Bot|Bearer|DeepL-Auth-Key)\s+)[A-Za-z0-9._~+:/=-]+", re.IGNORECASE)
+
+
+class PrivacyQueueHandler(QueueHandler):
+    """Keep provider payloads and credentials out of both logging sinks."""
+
+    def __init__(self, log_queue, secrets=()):
+        super().__init__(log_queue)
+        self.secrets = sorted(
+            {form for secret in secrets if secret for form in (secret, quote(secret, safe=""), quote_plus(secret))},
+            key=len, reverse=True,
+        )
+
+    def redact(self, message: str) -> str:
+        for secret in self.secrets:
+            message = message.replace(secret, "[redacted]")
+        for pattern in (_WEBHOOK, _QUERY_SECRET, _AUTH):
+            message = pattern.sub(r"\1[redacted]", message)
+        return message
+
+    @staticmethod
+    def safe_arg(value):
+        if not isinstance(value, BaseException):
+            return value
+        status = getattr(value, "status", None)
+        code = getattr(value, "code", None)
+        return type(value).__name__ + (f" HTTP {status}" if isinstance(status, int) else "") + (
+            f" code {code}" if isinstance(code, int) else ""
+        )
+
+    def prepare(self, record):
+        record = copy.copy(record)
+        if isinstance(record.msg, BaseException):
+            record.msg = self.safe_arg(record.msg)
+        if isinstance(record.args, dict):
+            record.args = {key: self.safe_arg(value) for key, value in record.args.items()}
+        elif record.args:
+            record.args = tuple(self.safe_arg(value) for value in record.args)
+        message = record.getMessage()
+        if record.exc_info and record.exc_info[1] is not None:
+            error = record.exc_info[1]
+            frames = traceback.extract_tb(record.exc_info[2])
+            # Preserve locations without exception messages, source lines, or locals.
+            locations = " -> ".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in frames)
+            message += f" | {self.safe_arg(error)} at {locations}"
+        record.msg = self.redact(message)
+        record.args = None
+        record.exc_info = None
+        record.exc_text = None
+        record.stack_info = None
+        return super().prepare(record)
 
 
 def _stop_listener() -> None:
@@ -20,7 +78,7 @@ def _stop_listener() -> None:
             pass
 
 
-def configure_logging(log_dir: Path, level: str) -> None:
+def configure_logging(log_dir: Path, level: str, *, secrets: tuple[str, ...] = ()) -> None:
     """Configure non-blocking application logging.
 
     Discord's gateway heartbeat runs on the asyncio event-loop thread. Direct
@@ -53,7 +111,7 @@ def configure_logging(log_dir: Path, level: str) -> None:
     file_handler.setFormatter(formatter)
 
     log_queue: queue.SimpleQueue = queue.SimpleQueue()
-    queue_handler = QueueHandler(log_queue)
+    queue_handler = PrivacyQueueHandler(log_queue, secrets)
     queue_handler.setLevel(numeric_level)
 
     root = logging.getLogger()

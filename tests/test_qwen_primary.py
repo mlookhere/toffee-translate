@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import subprocess
+import tempfile
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import threading
@@ -294,6 +298,34 @@ class QwenPrimaryTests(unittest.TestCase):
         self.assertIn("context=context", text)
         db_text = (root / "src" / "translator_bot" / "db.py").read_text(encoding="utf-8")
         self.assertNotIn("room_context", db_text)
+
+    def test_managed_runtime_does_not_inherit_provider_credentials_or_log_raw_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            translator = QwenLocalTranslator(
+                enabled=True, model_path=root / "model.gguf", server_path=root / "llama.exe",
+                koboldcpp_path=root / "kobold.exe", host="127.0.0.1", port=8091,
+                auto_start=True, cpu_threads=2, context_size=2048, startup_timeout_seconds=30,
+                request_timeout_seconds=10, max_output_tokens=256, temperature=0.0,
+                top_p=0.8, log_dir=root / "logs",
+            )
+            for runtime in ("koboldcpp", "llama_cpp"):
+                with self.subTest(runtime=runtime), patch.dict(os.environ, {
+                    "DISCORD_TOKEN": "test-discord-token", "GOOGLE_TRANSLATE_API_KEY": "test-google-key",
+                    "DEEPL_API_KEY": "test-deepl-key", "GEMINI_API_KEY": "test-gemini-key",
+                    "GOOGLE_APPLICATION_CREDENTIALS": "test-file", "HF_TOKEN": "test-hf",
+                    "TOFFEE_TEST_NON_SECRET": "preserved",
+                }), patch("translator_bot.qwen.subprocess.Popen") as spawn:
+                    translator._spawn_server(runtime)
+                    kwargs = spawn.call_args.kwargs
+                    self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+                    self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+                    self.assertEqual(kwargs["env"]["TOFFEE_TEST_NON_SECRET"], "preserved")
+                    for secret in ("DISCORD_TOKEN", "GOOGLE_TRANSLATE_API_KEY", "DEEPL_API_KEY",
+                                   "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "HF_TOKEN"):
+                        self.assertNotIn(secret, kwargs["env"])
+                        self.assertIn(secret, os.environ)
+                    self.assertFalse((root / "logs").exists())
 
     def test_qwen_server_launch_resolves_model_and_runtime_paths(self):
         root = Path(__file__).resolve().parents[1]

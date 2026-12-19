@@ -35,17 +35,34 @@ def _member_can_manage_guild(interaction: discord.Interaction) -> bool:
     )
 
 
-def _resolve_guild_channel(guild: discord.Guild, channel_id: int):
-    getter = getattr(guild, "get_channel_or_thread", None)
-    if getter:
-        channel = getter(channel_id)
-        if channel is not None:
-            return channel
-    return guild.get_channel(channel_id)
+async def _fresh_admin(bot, interaction):
+    guild_id = interaction.guild_id
+    if (not _member_can_manage_guild(interaction) or guild_id != interaction.guild.id):
+        raise ValueError("You need Manage Server to configure translation rooms.")
+    if not bot.guild_access_allowed(guild_id):
+        raise ValueError("ToffeeTranslate is unavailable in this server.")
+    guild = await bot.fetch_guild(guild_id)
+    requester = await guild.fetch_member(interaction.user.id)
+    if not (requester.guild_permissions.manage_guild or requester.guild_permissions.administrator):
+        raise ValueError("You need Manage Server to configure translation rooms.")
+    return guild, requester
 
 
-def _room_channel_permission_error(bot, guild: discord.Guild, channel) -> str | None:
-    member = guild.me or (guild.get_member(bot.user.id) if bot.user else None)
+@dataclass(frozen=True, slots=True)
+class _SetupAccess:
+    guild: discord.Guild
+    user: discord.Member
+    bot_member: discord.Member
+
+
+async def _fresh_setup_access(bot, interaction):
+    guild, requester = await _fresh_admin(bot, interaction)
+    return _SetupAccess(guild, requester, await guild.fetch_member(bot.user.id))
+
+
+def _room_channel_permission_error(bot, guild: discord.Guild, channel, *, member=None) -> str | None:
+    if member is None:
+        member = guild.me or (guild.get_member(bot.user.id) if bot.user else None)
     if member is None:
         return "I could not resolve my server member permissions."
     if not hasattr(channel, "permissions_for"):
@@ -79,48 +96,47 @@ async def _configure_room_link(
     requester_id: int,
 ) -> str:
     guild = interaction.guild
-    if guild is None:
-        raise ValueError("This can only be configured inside a server.")
+    if guild is None or interaction.user.id != requester_id or not _member_can_manage_guild(interaction):
+        raise ValueError("You need Manage Server to configure translation rooms.")
     if source_channel_id == destination_channel_id:
         raise ValueError("The source and destination channels must be different.")
 
-    source = _resolve_guild_channel(guild, source_channel_id)
-    destination = _resolve_guild_channel(guild, destination_channel_id)
-    if source is None:
-        raise ValueError("The source channel no longer exists or is unavailable.")
-    if destination is None:
-        raise ValueError("The destination channel could not be resolved.")
+    async def inspect_channels():
+        access = await _fresh_setup_access(bot, interaction)
+        current, requester, bot_member = access.guild, access.user, access.bot_member
+        channels = await _fresh_setup_channels(current)
+        selected = (channels.get(source_channel_id), channels.get(destination_channel_id))
+        for channel in selected:
+            if not isinstance(channel, discord.TextChannel):
+                raise ValueError("A selected text channel no longer exists or is unavailable.")
+            if not channel.permissions_for(requester).view_channel:
+                raise ValueError("You must be able to view both selected channels.")
+            error = _room_channel_permission_error(bot, current, channel, member=bot_member)
+            if error:
+                raise ValueError(error)
+        return selected
 
-    source_room = await bot.store.get_translation_room_for_channel(guild.id, source_channel_id)
-    destination_room = await bot.store.get_translation_room_for_channel(guild.id, destination_channel_id)
-    if destination_room is not None and (source_room is None or destination_room.room_id != source_room.room_id):
-        raise ValueError("The destination channel already belongs to another translation room.")
-    if source_room is not None and destination_channel_id == source_room.primary_channel_id:
-        raise ValueError("The primary channel cannot be selected as a translated destination.")
-
-    for channel in (source, destination):
-        permission_error = _room_channel_permission_error(bot, guild, channel)
-        if permission_error:
-            raise ValueError(permission_error)
-
-    # Create/adopt webhooks before committing the room link. This surfaces webhook
-    # limits or permission problems during setup instead of on a user's first post.
-    try:
-        await bot.bridge_webhooks.ensure_with_retry(source)
-        await bot.bridge_webhooks.ensure_with_retry(destination)
-    except (discord.Forbidden, discord.HTTPException, RuntimeError) as exc:
-        raise ValueError(f"I could not prepare the translation webhooks: {exc}") from exc
-
+    # Serialize legacy link preparation and commit with other room changes and
+    # developer suspension. Recheck actual Discord access before persisting.
     async with guild_setup_lock(guild.id):
-        if not bot.guild_access_allowed(guild.id):
-            raise ValueError("ToffeeTranslate is unavailable in this server.")
-        room = await bot.store.link_translation_channel(
-            guild.id,
-            source_channel_id,
-            destination_channel_id,
-            target_language,
-            requester_id,
-        )
+        try:
+            source, destination = await inspect_channels()
+            source_room = await bot.store.get_translation_room_for_channel(guild.id, source_channel_id)
+            destination_room = await bot.store.get_translation_room_for_channel(guild.id, destination_channel_id)
+            if destination_room is not None and (source_room is None or destination_room.room_id != source_room.room_id):
+                raise ValueError("The destination channel already belongs to another translation room.")
+            if source_room is not None and destination_channel_id == source_room.primary_channel_id:
+                raise ValueError("The primary channel cannot be selected as a translated destination.")
+            await bot.bridge_webhooks.ensure_with_retry(source)
+            await bot.bridge_webhooks.ensure_with_retry(destination)
+            await inspect_channels()
+            room = await bot.store.link_translation_channel(
+                guild.id, source_channel_id, destination_channel_id, target_language, requester_id,
+            )
+        except (discord.HTTPException, RuntimeError) as exc:
+            # HTTP and provider error bodies are not safe customer-facing diagnostics.
+            log.warning("Legacy room setup failed for guild %s (%s)", guild.id, type(exc).__name__)
+            raise ValueError("Could not prepare the translation room. Review channel permissions and retry.") from exc
     members = await bot.store.list_translation_room_channels(room.room_id)
     destination_member = next((member for member in members if member.channel_id == destination_channel_id), None)
     target = destination_member.language if destination_member else target_language
@@ -174,6 +190,10 @@ class MirrorDestinationView(discord.ui.View):
         if not _member_can_manage_guild(interaction):
             await interaction.response.send_message("You need **Manage Server** to configure translation rooms.", ephemeral=True)
             return False
+        if (interaction.guild_id != self.guild_id
+                or not self.bot.guild_access_allowed(self.guild_id)):
+            await interaction.response.send_message("This setup is unavailable in this server.", ephemeral=True)
+            return False
         return True
 
     async def choose_destination(self, interaction: discord.Interaction, destination_channel_id: int) -> None:
@@ -212,6 +232,10 @@ class _MirrorPickerBaseView(discord.ui.View):
             return False
         if not _member_can_manage_guild(interaction):
             await interaction.response.send_message("You need **Manage Server** to configure translation rooms.", ephemeral=True)
+            return False
+        if (interaction.guild_id != self.guild_id
+                or not self.bot.guild_access_allowed(self.guild_id)):
+            await interaction.response.send_message("This setup is unavailable in this server.", ephemeral=True)
             return False
         if interaction.guild is None or interaction.guild.id != self.guild_id:
             await interaction.response.send_message("This setup is no longer attached to the original server.", ephemeral=True)
@@ -361,10 +385,8 @@ def _setup_destinations(primary_id, pairs, *, allow_empty=False):
     return destinations
 
 
-async def _setup_preview(bot, interaction, primary_id, primary_language, destinations, *, resolved=None):
-    guild = interaction.guild
-    if guild is None or not _member_can_manage_guild(interaction):
-        raise ValueError("You need Manage Server to configure translation rooms.")
+async def _setup_preview(bot, access, primary_id, primary_language, destinations, *, resolved):
+    guild = access.guild
     if not bot.guild_access_allowed(guild.id):
         raise ValueError("ToffeeTranslate is unavailable in this server.")
     # Read the current configuration, not the cached routing lookup.
@@ -388,12 +410,12 @@ async def _setup_preview(bot, interaction, primary_id, primary_language, destina
     proposed = {**current, primary_id: primary_language, **dict(destinations)}
     channels = {}
     for channel_id in proposed:
-        channel = guild.get_channel(channel_id) if resolved is None else resolved.get(channel_id)
+        channel = resolved.get(channel_id)
         if not isinstance(channel, discord.TextChannel):
             raise ValueError("A selected or existing room channel is no longer available.")
-        if not channel.permissions_for(interaction.user).view_channel:
+        if not channel.permissions_for(access.user).view_channel:
             raise ValueError("You must be able to view every channel in the resulting room.")
-        error = _room_channel_permission_error(bot, guild, channel)
+        error = _room_channel_permission_error(bot, guild, channel, member=access.bot_member)
         if error:
             raise ValueError(error)
         channels[channel_id] = channel
@@ -421,8 +443,8 @@ class SetupChannelCreation:
     new_overwrites: tuple = ()
 
 
-def _creation_context(interaction, primary, channels):
-    guild = interaction.guild
+def _creation_context(access, primary, channels):
+    guild = access.guild
     if not isinstance(primary, discord.TextChannel):
         raise ValueError("The primary channel is no longer available.")
     category = channels.get(primary.category_id) if primary.category_id else None
@@ -432,17 +454,17 @@ def _creation_context(interaction, primary, channels):
     # Inherit only known matching access rules. Do not copy or edit overwrites.
     if signature != (_overwrite_signature(category) if category else ()):
         raise ValueError("Automatic creation requires a primary channel with category-synced or default access. Select an existing channel instead.")
-    if guild.me is None:
+    if access.bot_member is None:
         raise ValueError("I could not resolve my server member permissions.")
-    for member in (interaction.user, guild.me):
+    for member in (access.user, access.bot_member):
         perms = category.permissions_for(member) if category else member.guild_permissions
         if not perms.manage_channels or not primary.permissions_for(member).manage_channels:
             raise ValueError("You and the bot need Manage Channels to create language channels.")
     return category, signature
 
 
-def _language_role_overwrites(interaction, primary, category, role):
-    guild = interaction.guild
+def _language_role_overwrites(access, primary, category, role):
+    guild = access.guild
     # Only narrow access from an uncustomized, public primary. Never broaden
     # access to an existing private or specially configured conversation.
     if _overwrite_signature(primary) or (category and _overwrite_signature(category)):
@@ -451,19 +473,19 @@ def _language_role_overwrites(interaction, primary, category, role):
         raise ValueError("Role-restricted creation requires a public primary channel.")
     if (role is None or role.id == guild.id or role.managed or role.permissions.value != 0):
         raise ValueError("Choose an unmanaged language-only role with no server permissions.")
-    for member in (interaction.user, guild.me):
+    for member in (access.user, access.bot_member):
         if not member.guild_permissions.manage_roles or not primary.permissions_for(member).manage_roles:
             raise ValueError("You and the bot need Manage Roles for role-restricted creation.")
         if category and not category.permissions_for(member).manage_roles:
             raise ValueError("You and the bot need Manage Roles in the primary category.")
         if member.id != guild.owner_id and not member.top_role > role:
             raise ValueError("The language role must be below both your and the bot's highest roles.")
-    if not interaction.user.guild_permissions.administrator and role.id not in {r.id for r in interaction.user.roles}:
+    if not access.user.guild_permissions.administrator and role.id not in {r.id for r in access.user.roles}:
         raise ValueError("You must already hold the selected language role or be an administrator.")
-    return _visibility_overwrites(guild, role, guild.me)
+    return _visibility_overwrites(guild, role, access.bot_member)
 
 
-def _creation_plan(interaction, primary_id, language, snapshot, channels, *, role=None):
+def _creation_plan(access, primary_id, language, snapshot, channels, *, role=None):
     primary = channels.get(primary_id)
     if not isinstance(primary, discord.TextChannel):
         raise ValueError("The primary channel is no longer available.")
@@ -477,20 +499,20 @@ def _creation_plan(interaction, primary_id, language, snapshot, channels, *, rol
             raise ValueError(f"#{name} already exists. Select the channel explicitly instead of creating it again.")
         if role is None:
             return SetupChannelCreation(name, language, primary.category_id, (), primary.nsfw, matches[0].id)
-        category, signature = _creation_context(interaction, primary, channels)
-        restricted = _permission_signature(_language_role_overwrites(interaction, primary, category, role))
+        category, signature = _creation_context(access, primary, channels)
+        restricted = _permission_signature(_language_role_overwrites(access, primary, category, role))
         if _overwrite_signature(matches[0]) != restricted:
             raise ValueError("The existing channel has different access rules. Existing permissions will not be changed.")
         return SetupChannelCreation(name, language, primary.category_id, signature, primary.nsfw,
                                     matches[0].id, role.id, restricted)
-    category, signature = _creation_context(interaction, primary, channels)
-    restricted = _permission_signature(_language_role_overwrites(interaction, primary, category, role)) if role else signature
+    category, signature = _creation_context(access, primary, channels)
+    restricted = _permission_signature(_language_role_overwrites(access, primary, category, role)) if role else signature
     return SetupChannelCreation(name, language, category.id if category else None, signature, primary.nsfw,
                                 role_id=role.id if role else None, new_overwrites=restricted)
 
 
-async def _fresh_language_role(guild, role_id):
-    role = next((role for role in await guild.fetch_roles() if role.id == role_id), None)
+def _setup_language_role(guild, role_id):
+    role = next((role for role in guild.roles if role.id == role_id), None)
     if role is None:
         raise ValueError("The selected language role no longer exists.")
     return role
@@ -522,6 +544,8 @@ class GuidedSetupView(discord.ui.View):
 
     @discord.ui.button(label="Confirm setup", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self.interaction_check(interaction):
+            return
         if self.finished:
             await interaction.response.send_message("This setup has already been handled.", ephemeral=True)
             return
@@ -536,15 +560,17 @@ class GuidedSetupView(discord.ui.View):
                         await self.bot.store.room_access_revision(self.guild_id) != self.access_revision):
                     raise ValueError("Language access changed after preview. Run /setup again.")
                 destinations = list(self.destinations)
-                resolved = await _fresh_setup_channels(interaction.guild)
+                access = await _fresh_setup_access(self.bot, interaction)
+                resolved = await _fresh_setup_channels(access.guild)
+                created_channel_id = None
                 snapshot, _, channels = await _setup_preview(
-                    self.bot, interaction, self.primary_id, self.primary_language, destinations, resolved=resolved,
+                    self.bot, access, self.primary_id, self.primary_language, destinations, resolved=resolved,
                 )
                 if snapshot != self.snapshot:
                     raise ValueError("The room changed after preview. Run /setup again.")
                 if self.creation:
-                    role = await _fresh_language_role(interaction.guild, self.creation.role_id) if self.creation.role_id else None
-                    plan = _creation_plan(interaction, self.primary_id, self.creation.language, snapshot, resolved, role=role)
+                    role = _setup_language_role(access.guild, self.creation.role_id) if self.creation.role_id else None
+                    plan = _creation_plan(access, self.primary_id, self.creation.language, snapshot, resolved, role=role)
                     if plan != self.creation:
                         raise ValueError("The channel creation plan changed. Run /setup again.")
                     if self.self_service:
@@ -557,16 +583,17 @@ class GuidedSetupView(discord.ui.View):
                         options = {}
                         if role:
                             options["overwrites"] = _language_role_overwrites(
-                                interaction, resolved[self.primary_id], resolved.get(plan.category_id), role,
+                                access, resolved[self.primary_id], resolved.get(plan.category_id), role,
                             )
-                        created = await interaction.guild.create_text_channel(
+                        created = await access.guild.create_text_channel(
                             plan.name, category=resolved.get(plan.category_id), nsfw=plan.nsfw,
                             reason="ToffeeTranslate guided setup confirmed", **options,
                         )
                         channel_id = created.id
-                        resolved = await _fresh_setup_channels(interaction.guild)
+                        access = await _fresh_setup_access(self.bot, interaction)
+                        resolved = await _fresh_setup_channels(access.guild)
                         primary = resolved.get(self.primary_id)
-                        _, signature = _creation_context(interaction, primary, resolved)
+                        _, signature = _creation_context(access, primary, resolved)
                         new_channel = resolved.get(channel_id)
                         if (not isinstance(new_channel, discord.TextChannel)
                                 or primary.category_id != plan.category_id or primary.nsfw != plan.nsfw
@@ -574,31 +601,33 @@ class GuidedSetupView(discord.ui.View):
                                 or _overwrite_signature(new_channel) != plan.new_overwrites
                                 or new_channel.nsfw != plan.nsfw or new_channel.name != plan.name):
                             raise ValueError("Channel access changed during creation. No new links were saved.")
+                    created_channel_id = channel_id
                     if channel_id in dict(destinations) and dict(destinations)[channel_id] != plan.language:
                         raise ValueError("The selected channel has a conflicting language.")
                     if channel_id not in dict(destinations):
                         destinations.append((channel_id, plan.language))
                     snapshot, _, channels = await _setup_preview(
-                        self.bot, interaction, self.primary_id, self.primary_language, destinations, resolved=resolved,
+                        self.bot, access, self.primary_id, self.primary_language, destinations, resolved=resolved,
                     )
                     if snapshot != self.snapshot:
                         raise ValueError("The room changed after preview. Run /setup again.")
-                for channel_id in (self.primary_id, *(item[0] for item in destinations)):
-                    await self.bot.bridge_webhooks.ensure_with_retry(channels[channel_id])
-                resolved = await _fresh_setup_channels(interaction.guild)
+                for webhook_channel_id in (self.primary_id, *(item[0] for item in destinations)):
+                    await self.bot.bridge_webhooks.ensure_with_retry(channels[webhook_channel_id])
+                access = await _fresh_setup_access(self.bot, interaction)
+                resolved = await _fresh_setup_channels(access.guild)
                 snapshot, _, _ = await _setup_preview(
-                    self.bot, interaction, self.primary_id, self.primary_language, destinations, resolved=resolved,
+                    self.bot, access, self.primary_id, self.primary_language, destinations, resolved=resolved,
                 )
                 if snapshot != self.snapshot:
                     raise ValueError("The room changed after preview. Run /setup again.")
                 if created or (self.creation and self.creation.role_id):
                     primary = resolved.get(self.primary_id)
-                    category, signature = _creation_context(interaction, primary, resolved)
+                    category, signature = _creation_context(access, primary, resolved)
                     new_channel = resolved.get(created.id if created else self.creation.existing_id)
                     expected = self.creation.new_overwrites
                     if self.creation.role_id:
-                        role = await _fresh_language_role(interaction.guild, self.creation.role_id)
-                        if _permission_signature(_language_role_overwrites(interaction, primary, category, role)) != expected:
+                        role = _setup_language_role(access.guild, self.creation.role_id)
+                        if _permission_signature(_language_role_overwrites(access, primary, category, role)) != expected:
                             raise ValueError("Language role access changed during setup. No new links were saved.")
                     if (not isinstance(new_channel, discord.TextChannel)
                             or primary.category_id != self.creation.category_id or primary.nsfw != self.creation.nsfw
@@ -609,8 +638,8 @@ class GuidedSetupView(discord.ui.View):
                         raise ValueError("Channel access changed during setup. No new links were saved.")
                 options = {}
                 if self.self_service:
-                    _validate_self_service_scope(self.creation.role_id, resolved, channel_id)
-                    options["self_service_role"] = (channel_id, self.creation.role_id)
+                    _validate_self_service_scope(self.creation.role_id, resolved, created_channel_id)
+                    options["self_service_role"] = (created_channel_id, self.creation.role_id)
                     options["expected_access_revision"] = self.access_revision
                 await self.bot.store.link_translation_channels(
                     self.guild_id, self.primary_id, destinations,
@@ -666,6 +695,22 @@ class AdminCog(commands.Cog):
     async def cog_unload(self) -> None:
         self.bot.tree.remove_command(self.mirror_context.name, type=self.mirror_context.type)
 
+    async def _authorize_mutation(self, interaction, channel_id=None) -> bool:
+        """Called after deferring, under the guild's mutation lock."""
+        try:
+            guild, requester = await _fresh_admin(self.bot, interaction)
+            if channel_id is not None:
+                channel = (await _fresh_setup_channels(guild)).get(channel_id)
+                if not isinstance(channel, discord.TextChannel) or not channel.permissions_for(requester).view_channel:
+                    raise ValueError("You must be able to view the selected channel.")
+        except ValueError as exc:
+            await interaction.edit_original_response(content=str(exc))
+            return False
+        except discord.HTTPException:
+            await interaction.edit_original_response(content="Could not verify current server permissions. Try again.")
+            return False
+        return True
+
     async def _require_manage_guild(self, interaction: discord.Interaction) -> bool:
         if not _member_can_manage_guild(interaction):
             if interaction.response.is_done():
@@ -676,16 +721,18 @@ class AdminCog(commands.Cog):
         return True
 
     async def _require_owner(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id in self.bot.settings.owner_ids or await self.bot.is_owner(interaction.user):
+        if await self.bot.developer_authorized(interaction.user):
             return True
-        await interaction.response.send_message("Only the bot owner can install server-wide translation models.", ephemeral=True)
+        await interaction.response.send_message("Developer access required.", ephemeral=True)
         return False
 
     async def mirror_channel_context(self, interaction: discord.Interaction, message: discord.Message) -> None:
         if not await self._require_manage_guild(interaction):
             return
-        if interaction.guild is None or message.guild is None or interaction.guild.id != message.guild.id:
-            await interaction.response.send_message("This can only be configured inside a server.", ephemeral=True)
+        if (interaction.guild is None or message.guild is None or interaction.guild.id != message.guild.id
+                or interaction.channel_id != message.channel.id
+                or not interaction.permissions.view_channel):
+            await interaction.response.send_message("This message is unavailable for room setup.", ephemeral=True)
             return
 
         current_room = await self.bot.store.get_translation_room_for_channel(interaction.guild.id, message.channel.id)
@@ -744,12 +791,13 @@ class AdminCog(commands.Cog):
             destinations = _setup_destinations(primary.id, (
                 (destination, target), (destination2, target2), (destination3, target3),
             ), allow_empty=bool(new_code))
-            resolved = await _fresh_setup_channels(interaction.guild) if new_code else None
+            access = await _fresh_setup_access(self.bot, interaction)
+            resolved = await _fresh_setup_channels(access.guild)
             snapshot, preview, _ = await _setup_preview(
-                self.bot, interaction, primary.id, code, destinations, resolved=resolved,
+                self.bot, access, primary.id, code, destinations, resolved=resolved,
             )
-            role = await _fresh_language_role(interaction.guild, create_role.id) if create_role is not None else None
-            creation = _creation_plan(interaction, primary.id, new_code, snapshot, resolved, role=role) if new_code else None
+            role = _setup_language_role(access.guild, create_role.id) if create_role is not None else None
+            creation = _creation_plan(access, primary.id, new_code, snapshot, resolved, role=role) if new_code else None
             if creation:
                 if creation.existing_id is not None:
                     if creation.existing_id in dict(destinations) and dict(destinations)[creation.existing_id] != new_code:
@@ -790,8 +838,7 @@ class AdminCog(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
         lock = guild_setup_lock(interaction.guild_id)
         async with lock:
-            if not self.bot.guild_access_allowed(interaction.guild_id):
-                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+            if not await self._authorize_mutation(interaction, channel.id):
                 return
             changed = await self.bot.store.revoke_room_language_role(interaction.guild_id, channel.id)
         message = ("Self-service access disabled. Existing role memberships and permissions are unchanged."
@@ -841,8 +888,7 @@ class AdminCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with guild_setup_lock(interaction.guild_id):
-            if not self.bot.guild_access_allowed(interaction.guild_id):
-                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+            if not await self._authorize_mutation(interaction, channel.id):
                 return
             result = await self.bot.store.remove_translation_room_channel(interaction.guild_id, channel.id)
         if result == "primary":
@@ -859,8 +905,7 @@ class AdminCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with guild_setup_lock(interaction.guild_id):
-            if not self.bot.guild_access_allowed(interaction.guild_id):
-                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+            if not await self._authorize_mutation(interaction, channel.id):
                 return
             deleted = await self.bot.store.delete_translation_room_for_channel(interaction.guild_id, channel.id)
         await interaction.edit_original_response(content="Translation room deleted." if deleted else "That channel is not part of a translation room.")
@@ -877,8 +922,7 @@ class AdminCog(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with guild_setup_lock(interaction.guild_id):
-            if not self.bot.guild_access_allowed(interaction.guild_id):
-                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+            if not await self._authorize_mutation(interaction, channel.id):
                 return
             changed = await self.bot.store.set_translation_room_channel_language(interaction.guild_id, channel.id, target_code)
         await interaction.edit_original_response(content=(
@@ -949,11 +993,14 @@ class AdminCog(commands.Cog):
             translate_bots=translate_bots,
             reply_mode=reply_mode,
         )
-        await self.bot.store.save_channel_rule(rule)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with guild_setup_lock(interaction.guild_id):
+            if not await self._authorize_mutation(interaction, channel.id):
+                return
+            await self.bot.store.save_channel_rule(rule)
         names = ", ".join(f"{language_name(code)} (`{code}`)" for code in parsed_targets)
-        await interaction.response.send_message(
-            f"Auto-translation enabled in {channel.mention} → {names}. Source: **{language_name(rule.source_language) if rule.source_language else 'automatic'}**.",
-            ephemeral=True,
+        await interaction.edit_original_response(
+            content=f"Auto-translation enabled in {channel.mention} → {names}. Source: **{language_name(rule.source_language) if rule.source_language else 'automatic'}**.",
         )
 
     @autotranslate.command(name="remove", description="Disable passive translation in a text channel")
@@ -961,8 +1008,12 @@ class AdminCog(commands.Cog):
     async def autotranslate_remove(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
         if not await self._require_manage_guild(interaction):
             return
-        await self.bot.store.delete_channel_rule(interaction.guild_id, channel.id)
-        await interaction.response.send_message(f"Auto-translation removed from {channel.mention}.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with guild_setup_lock(interaction.guild_id):
+            if not await self._authorize_mutation(interaction, channel.id):
+                return
+            await self.bot.store.delete_channel_rule(interaction.guild_id, channel.id)
+        await interaction.edit_original_response(content=f"Auto-translation removed from {channel.mention}.")
 
     @autotranslate.command(name="list", description="List passive translation channels")
     @app_commands.default_permissions(manage_guild=True)
@@ -1004,8 +1055,7 @@ class AdminCog(commands.Cog):
         )
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with guild_setup_lock(interaction.guild_id):
-            if not self.bot.guild_access_allowed(interaction.guild_id):
-                await interaction.edit_original_response(content="ToffeeTranslate is unavailable in this server.")
+            if not await self._authorize_mutation(interaction):
                 return
             await self.bot.store.save_guild(value)
         await interaction.edit_original_response(content=f"Server translation is **{'enabled' if enabled else 'disabled'}**. Default target: **{language_name(code)}**. Flag-reaction translation: **{'on' if reaction_translation else 'off'}**.")
@@ -1025,6 +1075,8 @@ class AdminCog(commands.Cog):
 
     @models.command(name="list", description="List installed Argos translation model paths")
     async def models_list(self, interaction: discord.Interaction) -> None:
+        if not await self._require_owner(interaction):
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         pairs = sorted(await self.bot.engine.installed_pairs())
         if not pairs:
@@ -1048,8 +1100,8 @@ class AdminCog(commands.Cog):
             await interaction.followup.send(
                 "Model installed." if changed else "That translation path is already available.", ephemeral=True
             )
-        except TranslationError as exc:
-            await interaction.followup.send(f"Model install failed: {exc}", ephemeral=True)
+        except TranslationError:
+            await interaction.followup.send("Model install failed. Review the operator diagnostics.", ephemeral=True)
 
     @app_commands.command(name="stats", description="Show this server's local translation usage counters")
     @app_commands.default_permissions(manage_guild=True)
@@ -1065,7 +1117,7 @@ class AdminCog(commands.Cog):
     @app_commands.command(name="performance", description="Show rolling translation latency for the progressive room pipeline")
     @app_commands.default_permissions(manage_guild=True)
     async def performance(self, interaction: discord.Interaction) -> None:
-        if not await self._require_manage_guild(interaction):
+        if not await self._require_owner(interaction):
             return
         snapshot = self.bot.engine.performance_snapshot()
         if not snapshot:
@@ -1105,6 +1157,8 @@ class AdminCog(commands.Cog):
 
     @app_commands.command(name="health", description="Show bot, SQLite, provider, and translation-engine status")
     async def health(self, interaction: discord.Interaction) -> None:
+        if not await self._require_owner(interaction):
+            return
         latency_ms = round(self.bot.latency * 1000)
         pairs = await self.bot.engine.installed_pairs()
         qwen = await self.bot.engine.primary_status()

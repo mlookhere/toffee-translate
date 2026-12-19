@@ -544,10 +544,11 @@ Logs:
 
 ```text
 logs\translator-bot.log
-logs\koboldcpp.log
 ```
 
 ---
+
+Managed Qwen runtime output is discarded by default to prevent raw prompts/responses from being persisted. Application diagnostics retain readiness, exit code and failure type. If manually debugging a standalone runtime, use synthetic input only; do not expose a runtime endpoint beyond loopback. Protect historical runtime logs, .env backups and SQLite (including WAL/SHM files) from unrelated OS accounts. Git ignores generated .env backups, but does not remove already-tracked files. Use a dedicated service-private directory and verify effective ACLs before enabling the startup task.
 
 # 20. Recommended `.env` production values for a 4-vCPU / 16-GB VPS
 

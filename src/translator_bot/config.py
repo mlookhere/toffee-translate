@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -46,7 +46,7 @@ def _csv_int(name: str) -> tuple[int, ...]:
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    discord_token: str
+    discord_token: str = field(repr=False)
     owner_ids: tuple[int, ...]
     dev_guild_id: int | None
     enable_message_content: bool
@@ -91,19 +91,19 @@ class Settings:
     # Adaptive cloud boost (BYOK; every cloud provider is optional)
     enable_cloud_boost: bool
     fast_cloud_provider: str
-    google_translate_api_key: str
+    google_translate_api_key: str = field(repr=False)
     google_nmt_timeout_seconds: float
     google_nmt_concurrency: int
     google_cloud_project_id: str
     google_tllm_location: str
     google_tllm_timeout_seconds: float
     quality_cloud_provider: str
-    deepl_api_key: str
+    deepl_api_key: str = field(repr=False)
     deepl_free_api: bool
     deepl_timeout_seconds: float
     deepl_concurrency: int
     deepl_model_type: str
-    gemini_api_key: str
+    gemini_api_key: str = field(repr=False)
     gemini_model: str
     gemini_timeout_seconds: float
     cloud_hedge_delay_seconds: float
