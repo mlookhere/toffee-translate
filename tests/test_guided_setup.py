@@ -45,7 +45,7 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command.name, "setup")
         self.assertTrue(command.guild_only)
         self.assertTrue(command.default_permissions.manage_guild)
-        self.assertEqual(len(command.parameters), 9)
+        self.assertEqual(len(command.parameters), 10)
 
     def test_pairs_require_both_fields_and_distinct_channels(self):
         for pairs in ([(self.channels[2], None)], [(None, "ko")],
@@ -157,7 +157,7 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
             channel.id = 4
             channel.name = name
             channel.category_id = None
-            channel.overwrites = {}
+            channel.overwrites = kwargs.get("overwrites", {})
             channel.nsfw = kwargs["nsfw"]
             channel.permissions_for.return_value = discord.Permissions.all()
             self.channels[4] = channel
@@ -237,6 +237,100 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
         self.bot.store.link_translation_channels.assert_not_awaited()
         self.channels[4].delete.assert_not_called()
         self.assertIn("new channel may remain", self.interaction.edit_original_response.await_args.kwargs["content"])
+
+    def enable_role_creation(self):
+        guild = self.enable_creation()
+        guild.owner_id = 99
+        default = MagicMock(spec=discord.Role)
+        default.id = guild.id
+        default.permissions = discord.Permissions(view_channel=True)
+        guild.default_role = default
+        role = MagicMock(spec=discord.Role)
+        role.id = 50
+        role.managed = False
+        role.permissions = discord.Permissions.none()
+        self.user.guild_permissions = discord.Permissions(manage_guild=True, manage_channels=True, manage_roles=True)
+        self.user.roles = [role]
+        self.user.top_role = MagicMock()
+        self.user.top_role.__gt__.return_value = True
+        member = MagicMock(spec=discord.Member)
+        member.id = 11
+        member.guild_permissions = discord.Permissions.all()
+        member.top_role = MagicMock()
+        member.top_role.__gt__.return_value = True
+        guild.me = member
+        guild.fetch_roles = AsyncMock(return_value=[default, role])
+        return guild, role
+
+    async def role_creation_view(self, role):
+        snapshot, _, _ = await _setup_preview(self.bot, self.interaction, 1, "en", [])
+        plan = _creation_plan(self.interaction, 1, "ko", snapshot, self.channels, role=role)
+        return GuidedSetupView(self.bot, self.interaction, 1, "en", [], snapshot, creation=plan)
+
+    async def test_role_creation_uses_only_explicit_visibility_overwrites(self):
+        guild, role = self.enable_role_creation()
+        view = await self.role_creation_view(role)
+        guild.create_text_channel.assert_not_awaited()
+        await view.confirm.callback(self.interaction)
+        overwrites = guild.create_text_channel.await_args.kwargs["overwrites"]
+        self.assertEqual(overwrites, {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            role: discord.PermissionOverwrite(view_channel=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True),
+        })
+        self.bot.store.link_translation_channels.assert_awaited_once()
+        self.channels[1].set_permissions.assert_not_called()
+        self.user.add_roles.assert_not_called()
+
+    async def test_role_creation_rejects_privileged_or_managed_role(self):
+        _, role = self.enable_role_creation()
+        role.permissions = discord.Permissions(administrator=True)
+        with self.assertRaisesRegex(ValueError, "language-only"):
+            await self.role_creation_view(role)
+        role.permissions = discord.Permissions.none()
+        role.managed = True
+        with self.assertRaisesRegex(ValueError, "language-only"):
+            await self.role_creation_view(role)
+
+    async def test_role_creation_rejects_missing_permission_and_hierarchy(self):
+        guild, role = self.enable_role_creation()
+        guild.me.guild_permissions = discord.Permissions(manage_channels=True)
+        with self.assertRaisesRegex(ValueError, "Manage Roles"):
+            await self.role_creation_view(role)
+        guild.me.guild_permissions = discord.Permissions.all()
+        guild.me.top_role.__gt__.return_value = False
+        with self.assertRaisesRegex(ValueError, "highest roles"):
+            await self.role_creation_view(role)
+
+    async def test_role_creation_rejects_private_primary(self):
+        guild, role = self.enable_role_creation()
+        guild.default_role.permissions = discord.Permissions.none()
+        with self.assertRaisesRegex(ValueError, "public primary"):
+            await self.role_creation_view(role)
+
+    async def test_role_deleted_or_changed_before_confirmation(self):
+        guild, role = self.enable_role_creation()
+        view = await self.role_creation_view(role)
+        guild.fetch_roles.return_value = []
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_not_awaited()
+        self.bot.store.link_translation_channels.assert_not_awaited()
+
+    async def test_role_creation_rejects_requester_without_role(self):
+        _, role = self.enable_role_creation()
+        self.user.roles = []
+        with self.assertRaisesRegex(ValueError, "already hold"):
+            await self.role_creation_view(role)
+
+    async def test_role_change_during_webhook_preparation_blocks_link(self):
+        guild, role = self.enable_role_creation()
+        view = await self.role_creation_view(role)
+        async def change_role(channel):
+            role.permissions = discord.Permissions(manage_guild=True)
+        self.bot.bridge_webhooks.ensure_with_retry.side_effect = change_role
+        await view.confirm.callback(self.interaction)
+        guild.create_text_channel.assert_awaited_once()
+        self.bot.store.link_translation_channels.assert_not_awaited()
 
 
 class SimpleNamespaceRole:

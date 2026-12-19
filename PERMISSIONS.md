@@ -43,7 +43,7 @@ If deletion fails because a permission is missing, restore the grant; the bot re
 | Permission | Only needed for |
 | --- | --- |
 | Manage Channels | Optional automatic language-channel creation; both requester and bot need effective access in the primary channel and category (or guild for uncategorized channels) |
-| Manage Roles | Planned optional language-role assignment and channel permission overwrites (not yet implemented) |
+| Manage Roles | Optional role-restricted channel creation; requester and bot need effective grants and hierarchy above the selected role. Self-service role assignment remains planned. |
 
 Existing-channel setup works without these grants. Automatic creation uses the primary category's inherited access or uncategorized default access, and refuses custom primary overwrites. No existing role/channel access rules are edited. A failed setup can leave a new unlinked channel; explicitly select it on retry.  Explicitly preview and confirm any access changes; never require Administrator or modify unrelated roles. Check the role hierarchy and effective channel overrides. 
 
@@ -60,3 +60,5 @@ M2 delivery recovery is autonomous; no administrator commands or user interventi
 Optional View Original Profile message action uses existing application commands and Read Message History. It returns the real speaker's profile privately, never the source channel or message link. No new bot grants, gateway intents or installation scopes.
 
 Native media metadata, spoiler fallback protection, silent delivery, link-preview suppression and current-room reaction validation use existing Attach Files, Embed Links, Read Message History and Add Reactions permissions. No new grants, intents or scopes.
+
+Role-restricted creation uses `create_role` together with `create_language`. Only an unmanaged role with zero server permissions is accepted; the primary must have default public access and no custom overwrites. The new channel denies View Channel to @everyone and permits it for the selected role and bot member. Discord administrators/owner bypass channel restrictions. No existing roles, memberships or channel overwrites are modified. The requester must already hold that role or be an administrator. This is visibility, not confidentiality between linked channels; all linked room messages still mirror across the room.
