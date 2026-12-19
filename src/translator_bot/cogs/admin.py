@@ -35,17 +35,9 @@ def _member_can_manage_guild(interaction: discord.Interaction) -> bool:
     )
 
 
-def _resolve_guild_channel(guild: discord.Guild, channel_id: int):
-    getter = getattr(guild, "get_channel_or_thread", None)
-    if getter:
-        channel = getter(channel_id)
-        if channel is not None:
-            return channel
-    return guild.get_channel(channel_id)
-
-
-def _room_channel_permission_error(bot, guild: discord.Guild, channel) -> str | None:
-    member = guild.me or (guild.get_member(bot.user.id) if bot.user else None)
+def _room_channel_permission_error(bot, guild: discord.Guild, channel, *, member=None) -> str | None:
+    if member is None:
+        member = guild.me or (guild.get_member(bot.user.id) if bot.user else None)
     if member is None:
         return "I could not resolve my server member permissions."
     if not hasattr(channel, "permissions_for"):
@@ -79,48 +71,53 @@ async def _configure_room_link(
     requester_id: int,
 ) -> str:
     guild = interaction.guild
-    if guild is None:
-        raise ValueError("This can only be configured inside a server.")
+    if guild is None or interaction.user.id != requester_id or not _member_can_manage_guild(interaction):
+        raise ValueError("You need Manage Server to configure translation rooms.")
     if source_channel_id == destination_channel_id:
         raise ValueError("The source and destination channels must be different.")
 
-    source = _resolve_guild_channel(guild, source_channel_id)
-    destination = _resolve_guild_channel(guild, destination_channel_id)
-    if source is None:
-        raise ValueError("The source channel no longer exists or is unavailable.")
-    if destination is None:
-        raise ValueError("The destination channel could not be resolved.")
-
-    source_room = await bot.store.get_translation_room_for_channel(guild.id, source_channel_id)
-    destination_room = await bot.store.get_translation_room_for_channel(guild.id, destination_channel_id)
-    if destination_room is not None and (source_room is None or destination_room.room_id != source_room.room_id):
-        raise ValueError("The destination channel already belongs to another translation room.")
-    if source_room is not None and destination_channel_id == source_room.primary_channel_id:
-        raise ValueError("The primary channel cannot be selected as a translated destination.")
-
-    for channel in (source, destination):
-        permission_error = _room_channel_permission_error(bot, guild, channel)
-        if permission_error:
-            raise ValueError(permission_error)
-
-    # Create/adopt webhooks before committing the room link. This surfaces webhook
-    # limits or permission problems during setup instead of on a user's first post.
-    try:
-        await bot.bridge_webhooks.ensure_with_retry(source)
-        await bot.bridge_webhooks.ensure_with_retry(destination)
-    except (discord.Forbidden, discord.HTTPException, RuntimeError) as exc:
-        raise ValueError(f"I could not prepare the translation webhooks: {exc}") from exc
-
-    async with guild_setup_lock(guild.id):
+    async def inspect_channels():
         if not bot.guild_access_allowed(guild.id):
             raise ValueError("ToffeeTranslate is unavailable in this server.")
-        room = await bot.store.link_translation_channel(
-            guild.id,
-            source_channel_id,
-            destination_channel_id,
-            target_language,
-            requester_id,
-        )
+        # Use fresh roles, members and channel overwrites, not the gateway cache.
+        current = await bot.fetch_guild(guild.id)
+        requester = await current.fetch_member(requester_id)
+        bot_member = await current.fetch_member(bot.user.id)
+        if not requester.guild_permissions.manage_guild:
+            raise ValueError("You need Manage Server to configure translation rooms.")
+        channels = await _fresh_setup_channels(current)
+        selected = (channels.get(source_channel_id), channels.get(destination_channel_id))
+        for channel in selected:
+            if not isinstance(channel, discord.TextChannel):
+                raise ValueError("A selected text channel no longer exists or is unavailable.")
+            if not channel.permissions_for(requester).view_channel:
+                raise ValueError("You must be able to view both selected channels.")
+            error = _room_channel_permission_error(bot, current, channel, member=bot_member)
+            if error:
+                raise ValueError(error)
+        return selected
+
+    # Serialize legacy link preparation and commit with other room changes and
+    # developer suspension. Recheck actual Discord access before persisting.
+    async with guild_setup_lock(guild.id):
+        try:
+            source, destination = await inspect_channels()
+            source_room = await bot.store.get_translation_room_for_channel(guild.id, source_channel_id)
+            destination_room = await bot.store.get_translation_room_for_channel(guild.id, destination_channel_id)
+            if destination_room is not None and (source_room is None or destination_room.room_id != source_room.room_id):
+                raise ValueError("The destination channel already belongs to another translation room.")
+            if source_room is not None and destination_channel_id == source_room.primary_channel_id:
+                raise ValueError("The primary channel cannot be selected as a translated destination.")
+            await bot.bridge_webhooks.ensure_with_retry(source)
+            await bot.bridge_webhooks.ensure_with_retry(destination)
+            await inspect_channels()
+            room = await bot.store.link_translation_channel(
+                guild.id, source_channel_id, destination_channel_id, target_language, requester_id,
+            )
+        except (discord.HTTPException, RuntimeError) as exc:
+            # HTTP and provider error bodies are not safe customer-facing diagnostics.
+            log.warning("Legacy room setup failed for guild %s (%s)", guild.id, type(exc).__name__)
+            raise ValueError("Could not prepare the translation room. Review channel permissions and retry.") from exc
     members = await bot.store.list_translation_room_channels(room.room_id)
     destination_member = next((member for member in members if member.channel_id == destination_channel_id), None)
     target = destination_member.language if destination_member else target_language
@@ -174,6 +171,10 @@ class MirrorDestinationView(discord.ui.View):
         if not _member_can_manage_guild(interaction):
             await interaction.response.send_message("You need **Manage Server** to configure translation rooms.", ephemeral=True)
             return False
+        if (interaction.guild_id != self.guild_id
+                or not self.bot.guild_access_allowed(self.guild_id)):
+            await interaction.response.send_message("This setup is unavailable in this server.", ephemeral=True)
+            return False
         return True
 
     async def choose_destination(self, interaction: discord.Interaction, destination_channel_id: int) -> None:
@@ -212,6 +213,10 @@ class _MirrorPickerBaseView(discord.ui.View):
             return False
         if not _member_can_manage_guild(interaction):
             await interaction.response.send_message("You need **Manage Server** to configure translation rooms.", ephemeral=True)
+            return False
+        if (interaction.guild_id != self.guild_id
+                or not self.bot.guild_access_allowed(self.guild_id)):
+            await interaction.response.send_message("This setup is unavailable in this server.", ephemeral=True)
             return False
         if interaction.guild is None or interaction.guild.id != self.guild_id:
             await interaction.response.send_message("This setup is no longer attached to the original server.", ephemeral=True)
@@ -676,16 +681,18 @@ class AdminCog(commands.Cog):
         return True
 
     async def _require_owner(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id in self.bot.settings.owner_ids or await self.bot.is_owner(interaction.user):
+        if await self.bot.developer_authorized(interaction.user):
             return True
-        await interaction.response.send_message("Only the bot owner can install server-wide translation models.", ephemeral=True)
+        await interaction.response.send_message("Developer access required.", ephemeral=True)
         return False
 
     async def mirror_channel_context(self, interaction: discord.Interaction, message: discord.Message) -> None:
         if not await self._require_manage_guild(interaction):
             return
-        if interaction.guild is None or message.guild is None or interaction.guild.id != message.guild.id:
-            await interaction.response.send_message("This can only be configured inside a server.", ephemeral=True)
+        if (interaction.guild is None or message.guild is None or interaction.guild.id != message.guild.id
+                or interaction.channel_id != message.channel.id
+                or not interaction.permissions.view_channel):
+            await interaction.response.send_message("This message is unavailable for room setup.", ephemeral=True)
             return
 
         current_room = await self.bot.store.get_translation_room_for_channel(interaction.guild.id, message.channel.id)
@@ -1040,6 +1047,8 @@ class AdminCog(commands.Cog):
 
     @models.command(name="list", description="List installed Argos translation model paths")
     async def models_list(self, interaction: discord.Interaction) -> None:
+        if not await self._require_owner(interaction):
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         pairs = sorted(await self.bot.engine.installed_pairs())
         if not pairs:
@@ -1063,8 +1072,8 @@ class AdminCog(commands.Cog):
             await interaction.followup.send(
                 "Model installed." if changed else "That translation path is already available.", ephemeral=True
             )
-        except TranslationError as exc:
-            await interaction.followup.send(f"Model install failed: {exc}", ephemeral=True)
+        except TranslationError:
+            await interaction.followup.send("Model install failed. Review the operator diagnostics.", ephemeral=True)
 
     @app_commands.command(name="stats", description="Show this server's local translation usage counters")
     @app_commands.default_permissions(manage_guild=True)
@@ -1080,7 +1089,7 @@ class AdminCog(commands.Cog):
     @app_commands.command(name="performance", description="Show rolling translation latency for the progressive room pipeline")
     @app_commands.default_permissions(manage_guild=True)
     async def performance(self, interaction: discord.Interaction) -> None:
-        if not await self._require_manage_guild(interaction):
+        if not await self._require_owner(interaction):
             return
         snapshot = self.bot.engine.performance_snapshot()
         if not snapshot:
@@ -1120,6 +1129,8 @@ class AdminCog(commands.Cog):
 
     @app_commands.command(name="health", description="Show bot, SQLite, provider, and translation-engine status")
     async def health(self, interaction: discord.Interaction) -> None:
+        if not await self._require_owner(interaction):
+            return
         latency_ms = round(self.bot.latency * 1000)
         pairs = await self.bot.engine.installed_pairs()
         qwen = await self.bot.engine.primary_status()

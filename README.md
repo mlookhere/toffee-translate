@@ -179,12 +179,15 @@ Before production:
 .\scripts\self-check.ps1
 ```
 
-Inside Discord:
+Inside Discord, service developers (application owner or `OWNER_IDS`) can run:
 
 ```text
 /health
 /performance
+/models list
 ```
+
+These commands expose global engine/provider diagnostics and are not available to customer server administrators. `/stats` remains a per-server usage view for users with Manage Server.
 
 `realtime-test` measures the actual first-visible race on the VPS instead of relying on synthetic estimates.
 

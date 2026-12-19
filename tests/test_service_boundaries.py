@@ -5,11 +5,11 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 
 from translator_bot.cogs.translation import TranslationCog
-from translator_bot.cogs.admin import AdminCog
+from translator_bot.cogs.admin import AdminCog, MirrorDestinationView, MirrorLanguagePickerView, _configure_room_link
 from translator_bot.errors import TranslationError
 
 
-class ServiceBoundaryTests(unittest.IsolatedAsyncioTestCase):
+class ServiceBoundaryFixture(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.allowed = True
         self.guild = SimpleNamespace(id=1)
@@ -41,6 +41,8 @@ class ServiceBoundaryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.cog = TranslationCog(self.bot)
 
+
+class ServiceBoundaryTests(ServiceBoundaryFixture):
     async def test_context_rejects_foreign_guild_before_translation(self):
         self.message.guild = SimpleNamespace(id=2)
         await self.cog.translate_message_context(self.interaction, self.message)
@@ -72,3 +74,80 @@ class ServiceBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.bot.store.save_channel_rule.assert_not_awaited()
         self.bot.store.delete_channel_rule.assert_not_awaited()
         self.assertIn("unavailable", self.interaction.edit_original_response.await_args.kwargs["content"])
+
+    async def test_customer_cannot_access_global_operator_diagnostics(self):
+        self.bot.developer_authorized = AsyncMock(return_value=False)
+        admin = AdminCog(self.bot)
+        for command in (admin.health, admin.performance, admin.models_list, admin.models_install):
+            with self.subTest(command=command.name):
+                await command.callback(admin, self.interaction, * (("en", "es") if command.name == "install" else ()))
+        self.assertEqual(self.interaction.response.send_message.await_count, 4)
+        self.interaction.response.defer.assert_not_awaited()
+        self.assertIn("Developer access required", self.interaction.response.send_message.await_args.args[0])
+
+    async def test_suspended_legacy_pickers_reject_interaction(self):
+        self.allowed = False
+        args = dict(requester_id=99, guild_id=1, source_channel_id=10)
+        for view in (MirrorLanguagePickerView(self.bot, **args),
+                     MirrorDestinationView(self.bot, **args, target_language="es")):
+            self.assertFalse(await view.interaction_check(self.interaction))
+
+
+class LegacyRoomAuthorizationTests(ServiceBoundaryFixture):
+    # Keep the shared interaction fixtures but exercise the real link helper.
+    def setUp(self):
+        super().setUp()
+        self.bot.user = SimpleNamespace(id=42)
+        self.bot_member = SimpleNamespace(id=42)
+        self.channels = {}
+        for channel_id in (10, 20):
+            channel = MagicMock(spec=discord.TextChannel)
+            channel.id = channel_id
+            channel.permissions_for.return_value = discord.Permissions.all()
+            self.channels[channel_id] = channel
+        self.guild.fetch_member = AsyncMock(side_effect=lambda user_id: self.user if user_id == 99 else self.bot_member)
+        self.guild.fetch_channels = AsyncMock(side_effect=lambda: list(self.channels.values()))
+        self.bot.fetch_guild = AsyncMock(return_value=self.guild)
+        self.bot.bridge_webhooks = SimpleNamespace(ensure_with_retry=AsyncMock())
+        self.bot.store.get_translation_room_for_channel = AsyncMock(return_value=None)
+        self.bot.store.link_translation_channel = AsyncMock(return_value=SimpleNamespace(
+            room_id=1, primary_channel_id=10, primary_language="en"))
+        self.bot.store.list_translation_room_channels = AsyncMock(return_value=[])
+
+    async def link(self):
+        return await _configure_room_link(self.bot, self.interaction, source_channel_id=10,
+                                          destination_channel_id=20, target_language="es", requester_id=99)
+
+    async def test_suspended_legacy_link_has_no_discord_side_effects(self):
+        self.allowed = False
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            await self.link()
+        self.bot.fetch_guild.assert_not_awaited()
+        self.bot.bridge_webhooks.ensure_with_retry.assert_not_awaited()
+
+    async def test_hidden_legacy_destination_is_not_linked(self):
+        self.channels[20].permissions_for.side_effect = lambda member: (
+            discord.Permissions.none() if member is self.user else discord.Permissions.all())
+        with self.assertRaisesRegex(ValueError, "view both"):
+            await self.link()
+        self.bot.bridge_webhooks.ensure_with_retry.assert_not_awaited()
+        self.bot.store.link_translation_channel.assert_not_awaited()
+
+    async def test_fresh_revoked_admin_cannot_link(self):
+        self.guild.fetch_member.side_effect = lambda user_id: (
+            SimpleNamespace(guild_permissions=discord.Permissions.none()) if user_id == 99 else self.bot_member)
+        with self.assertRaisesRegex(ValueError, "Manage Server"):
+            await self.link()
+        self.bot.bridge_webhooks.ensure_with_retry.assert_not_awaited()
+
+    async def test_channel_removed_during_webhook_setup_cannot_commit(self):
+        self.guild.fetch_channels.side_effect = [list(self.channels.values()), [self.channels[10]]]
+        with self.assertRaisesRegex(ValueError, "no longer exists"):
+            await self.link()
+        self.assertEqual(self.bot.bridge_webhooks.ensure_with_retry.await_count, 2)
+        self.bot.store.link_translation_channel.assert_not_awaited()
+
+    async def test_legacy_link_success_revalidates_and_commits_once(self):
+        await self.link()
+        self.assertEqual(self.bot.fetch_guild.await_count, 2)
+        self.bot.store.link_translation_channel.assert_awaited_once_with(1, 10, 20, "es", 99)
