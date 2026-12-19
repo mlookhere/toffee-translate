@@ -51,7 +51,7 @@ def isolated_listener():
         "_send_room_copy", "_room_group_lock", "_room_delivery_current",
         "_handle_room_delete", "_delete_room_group", "_delete_room_webhook_messages",
         "_delete_all_room_copies", "_delete_bulk_room_copies",
-        "_edit_existing_room_copy", "_after_room_copy_delivery", "_refresh_room_message",
+        "_edit_existing_room_copy", "_sync_copy_preview_flag", "_after_room_copy_delivery", "_refresh_room_message",
         "_delete_mapped_room_copies", "_retry_pending_room_deletions", "on_raw_message_edit",
         "_broadcast_room_message", "_consume_background_task", "_attachment_link_fallbacks",
         "_retry_pending_room_edits", "_safe_send_pretranslated_room_copy",
@@ -1431,3 +1431,66 @@ class NativeRoomDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.webhook.fetch_message.return_value.content = "Different text"
         await self.cog._promote_room_attachments(self.message, [self.member], (item,), key, 1)
         self.webhook.edit_message.assert_not_awaited()
+
+    async def test_edit_updates_preview_flag_only_when_needed(self):
+        self.message.flags = SimpleNamespace(suppress_embeds=True)
+        edited = SimpleNamespace(id=501, flags=SimpleNamespace(suppress_embeds=False))
+        self.webhook.edit_message.return_value = edited
+        copy = SimpleNamespace(webhook_id=42, flags=edited.flags, edit=AsyncMock())
+        self.destination.fetch_message = AsyncMock(return_value=copy)
+        self.assertTrue(await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="https://example.org", translated=False,
+            prepared_attachments=(), replace_existing=True,
+        ))
+        copy.edit.assert_awaited_once_with(suppress=True)
+        self.webhook.send.assert_not_awaited()
+        self.destination.fetch_message.reset_mock()
+        copy.edit.reset_mock()
+        edited.flags.suppress_embeds = True
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="https://example.org", translated=False,
+            prepared_attachments=(), replace_existing=True,
+        )
+        self.destination.fetch_message.assert_not_awaited()
+
+    async def test_preview_flag_can_be_restored_without_reposting(self):
+        self.message.flags = SimpleNamespace(suppress_embeds=False)
+        edited = SimpleNamespace(id=501, flags=SimpleNamespace(suppress_embeds=True))
+        self.webhook.edit_message.return_value = edited
+        copy = SimpleNamespace(webhook_id=42, flags=edited.flags, edit=AsyncMock())
+        self.destination.fetch_message = AsyncMock(return_value=copy)
+        await self.cog._send_pretranslated_room_copy(
+            self.message, None, self.member, rendered="https://example.org", translated=False,
+            prepared_attachments=(), replace_existing=True,
+        )
+        copy.edit.assert_awaited_once_with(suppress=False)
+
+    async def test_preview_sync_never_changes_human_message_or_stale_route(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        edited = SimpleNamespace(id=501, flags=SimpleNamespace(suppress_embeds=False))
+        copy = SimpleNamespace(webhook_id=None, flags=edited.flags, edit=AsyncMock())
+        self.destination.fetch_message = AsyncMock(return_value=copy)
+        await self.cog._sync_copy_preview_flag(key, 20, edited, suppress=True, room_id=1, language="ko", version=1)
+        copy.edit.assert_not_awaited()
+        copy.webhook_id = 42
+        self.store.room_route_active.return_value = False
+        await self.cog._sync_copy_preview_flag(key, 20, edited, suppress=True, room_id=1, language="ko", version=1)
+        copy.edit.assert_not_awaited()
+
+    async def test_flags_only_human_edit_synchronizes_but_unfurl_does_not(self):
+        key = (1, 10, 100)
+        self.cog._room_versions[key] = 1
+        self.cog._refresh_room_message = AsyncMock()
+        payload = SimpleNamespace(
+            guild_id=1, channel_id=10, message_id=100,
+            data={"flags": 4},
+            cached_message=SimpleNamespace(flags=SimpleNamespace(suppress_embeds=False)),
+        )
+        await self.cog.on_raw_message_edit(payload)
+        self.cog._refresh_room_message.assert_awaited_once_with(*key, version=2)
+        self.cog._refresh_room_message.reset_mock()
+        payload.data = {"flags": 0, "embeds": []}
+        payload.cached_message = None
+        await self.cog.on_raw_message_edit(payload)
+        self.cog._refresh_room_message.assert_not_awaited()

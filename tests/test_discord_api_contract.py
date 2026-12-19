@@ -17,6 +17,7 @@ class DiscordApiContractTests(unittest.TestCase):
     def test_webhook_edit_preserves_media_and_identity(self):
         params = inspect.signature(discord.Webhook.edit_message).parameters
         self.assertTrue({"message_id", "content", "attachments", "allowed_mentions"} <= params.keys())
+        self.assertIn("suppress", inspect.signature(discord.Message.edit).parameters)
         self.assertEqual(discord.AllowedMentions.none().to_dict()["parse"], [])
 
     def test_file_upload_supports_spoilers(self):

@@ -628,11 +628,16 @@ class ListenerCog(commands.Cog):
                         continue
                     if not self._room_delivery_current(key, version):
                         return
-                    await webhook.edit_message(
+                    edited = await webhook.edit_message(
                         copy.id, content=content or None, attachments=[*copy.attachments, *files],
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                     self._room_media_fallbacks.set(media_key, ())
+                    await self._sync_copy_preview_flag(
+                        key, destination_id, edited,
+                        suppress=bool(getattr(getattr(message, "flags", None), "suppress_embeds", False)),
+                        room_id=member.room_id, language=member.language, version=version,
+                    )
                 except (discord.HTTPException, discord.Forbidden, discord.NotFound, OSError) as exc:
                     log.debug("Could not upgrade room attachment for %s: %s", media_key, exc)
                 finally:
@@ -1203,6 +1208,31 @@ class ListenerCog(commands.Cog):
             else:
                 await self.bot.store.mark_pending_room_edit(*key)
 
+    async def _sync_copy_preview_flag(
+        self, key: tuple[int, int, int], destination_channel_id: int, edited,
+        *, suppress: bool, room_id: int, language: str, version: int | None,
+    ) -> None:
+        # The public webhook edit API has no suppress parameter. Use the
+        # supported channel Message.edit moderation operation only on mismatch.
+        flags = getattr(edited, "flags", None)
+        if flags is None or not isinstance(getattr(flags, "suppress_embeds", None), bool):
+            return
+        if flags.suppress_embeds == suppress:
+            return
+        try:
+            channel = self.bot.get_channel(destination_channel_id) or await self.bot.fetch_channel(destination_channel_id)
+            copy = await channel.fetch_message(edited.id)
+            if not self._room_delivery_current(key, version):
+                return
+            if not await self._room_route_active(key, destination_channel_id, room_id, language):
+                return
+            if not self._room_delivery_current(key, version):
+                return
+            if copy.webhook_id is not None and copy.flags.suppress_embeds != suppress:
+                await copy.edit(suppress=suppress)
+        except (discord.HTTPException, discord.Forbidden, discord.NotFound, AttributeError) as exc:
+            log.debug("Could not synchronize link preview for %s: %s", key, exc)
+
     async def _edit_existing_room_copy(
         self, key: tuple[int, int, int], destination_channel_id: int, webhook,
         chunks: list[str], files: list[discord.File] | None, *, username: str, avatar,
@@ -1234,7 +1264,7 @@ class ListenerCog(commands.Cog):
                         if index == 0 and files is not None:
                             kwargs["attachments"] = files
                         try:
-                            await webhook.edit_message(ids[index], **kwargs)
+                            edited = await webhook.edit_message(ids[index], **kwargs)
                         except discord.NotFound as exc:
                             if getattr(exc, "code", None) not in (10008, 10015):
                                 raise
@@ -1258,7 +1288,13 @@ class ListenerCog(commands.Cog):
                                     prepared_attachments, force_links=force_attachment_links,
                                 )
                             if historical is not None:
-                                await historical.edit_message(ids[index], **kwargs)
+                                edited = await historical.edit_message(ids[index], **kwargs)
+                                if send_flags is not None:
+                                    await self._sync_copy_preview_flag(
+                                        key, destination_channel_id, edited,
+                                        suppress=send_flags["suppress_embeds"], room_id=room_id,
+                                        language=language, version=version,
+                                    )
                                 continue
                             # Refinement cannot reconstruct a media-only copy safely.
                             # Retry from the original with full media preparation instead.
@@ -1293,10 +1329,17 @@ class ListenerCog(commands.Cog):
                             if replacement is None:
                                 raise RuntimeError("Discord did not return a replacement message ID.")
                             updated_ids.insert(index, replacement.id)
+                            edited = replacement
+                        if send_flags is not None:
+                            await self._sync_copy_preview_flag(
+                                key, destination_channel_id, edited,
+                                suppress=send_flags["suppress_embeds"], room_id=room_id,
+                                language=language, version=version,
+                            )
                     else:
                         sent = await webhook.send(
                             **kwargs, username=username, avatar_url=str(avatar) if avatar else None, wait=True,
-                            **(send_flags or {}),
+                            **{**(send_flags or {}), "silent": True},
                         )
                         if sent is None:
                             return []
@@ -1678,7 +1721,14 @@ class ListenerCog(commands.Cog):
         if payload.guild_id is None or not self.bot.guild_access_allowed(payload.guild_id):
             return
         if "content" not in payload.data and "attachments" not in payload.data:
-            return
+            flags = payload.data.get("flags")
+            if not isinstance(flags, int):
+                return
+            previous = getattr(getattr(payload, "cached_message", None), "flags", None)
+            if previous is not None and previous.suppress_embeds == bool(flags & 4):
+                return
+            if previous is None and "embeds" in payload.data:
+                return  # Ordinary unfurl events are not author edits.
         # Webhook copies are derived views, not independent author inputs.
         # Even an external token-holder edit must never rewrite a human's original
         # or be retranslated into the other rooms.
