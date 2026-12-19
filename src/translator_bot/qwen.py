@@ -124,7 +124,6 @@ class QwenLocalTranslator:
         # slower through CPU contention. M2M100/Argos still remain fallbacks.
         self._translate_lock = asyncio.Lock()
         self._process: subprocess.Popen | None = None
-        self._process_log = None
         self._last_failure: str | None = None
         self._running_runtime: str | None = None
         self._session: aiohttp.ClientSession | None = None
@@ -314,7 +313,6 @@ class QwenLocalTranslator:
             await self._wait_for_ready()
 
     def _spawn_server(self, runtime: str) -> None:
-        self.log_dir.mkdir(parents=True, exist_ok=True)
         label = self._runtime_label(runtime)
         # Resolve launch paths before changing the child process working directory.
         # On Windows, KoboldCpp resolves --model relative to its own cwd; passing
@@ -322,10 +320,6 @@ class QwenLocalTranslator:
         # missing. Absolute paths make CLI tests, bot auto-start, and services agree.
         runtime_path = self._runtime_path(runtime).resolve()
         model_path = self.model_path.resolve()
-        log_name = "koboldcpp.log" if runtime == "koboldcpp" else "llama-server.log"
-        log_path = self.log_dir / log_name
-        self._process_log = open(log_path, "a", encoding="utf-8", buffering=1)
-
         if runtime == "koboldcpp":
             args = [
                 str(runtime_path),
@@ -375,34 +369,42 @@ class QwenLocalTranslator:
             self.smartcache_slots,
             self.endpoint,
         )
+        # The managed local model needs neither Discord nor cloud credentials.
+        # Do not inherit known application/provider secrets or persist its raw
+        # stdout/stderr, which may contain conversation prompts and responses.
+        secret_names = {
+            "DISCORD_TOKEN", "GOOGLE_TRANSLATE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+            "DEEPL_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN", "OPENAI_API_KEY",
+        }
+        child_env = {key: value for key, value in os.environ.items() if key.upper() not in secret_names}
         self._process = subprocess.Popen(
             args,
             cwd=str(runtime_path.parent),
             stdin=subprocess.DEVNULL,
-            stdout=self._process_log,
-            stderr=subprocess.STDOUT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=child_env,
             creationflags=creationflags,
         )
 
     async def _wait_for_ready(self) -> None:
         runtime = self._running_runtime or self._selected_runtime()
         label = self._runtime_label(runtime)
-        log_name = "koboldcpp.log" if runtime == "koboldcpp" else "llama-server.log"
-        log_path = self.log_dir / log_name
         deadline = time.monotonic() + self.startup_timeout_seconds
         last = f"waiting for {label}"
         while time.monotonic() < deadline:
             if self._process is not None and self._process.poll() is not None:
                 last = f"{label} exited with code {self._process.returncode}"
                 self._last_failure = last
-                raise QwenUnavailable(f"{last}. Check {log_path}.")
+                raise QwenUnavailable(f"{last}. Check runtime installation and application diagnostics.")
             if await self.is_ready():
                 self._last_failure = None
                 log.info("Local Qwen translator is ready via %s at %s", label, self.endpoint)
                 return
             await asyncio.sleep(0.5)
         self._last_failure = f"{label} did not become ready within {self.startup_timeout_seconds}s"
-        raise QwenTimedOut(f"{self._last_failure}. Check {log_path}.")
+        raise QwenTimedOut(f"{self._last_failure}. Check runtime installation and application diagnostics.")
 
     @staticmethod
     def _context_block(context: Sequence[str]) -> str:
@@ -715,10 +717,4 @@ class QwenLocalTranslator:
                     process.kill()
                 except Exception:
                     pass
-        if self._process_log is not None:
-            try:
-                self._process_log.close()
-            except Exception:
-                pass
-            self._process_log = None
         self._running_runtime = None

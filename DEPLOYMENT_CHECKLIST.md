@@ -3,7 +3,9 @@
 ## Backups
 
 - [ ] Back up `.env`.
-- [ ] Back up `data\translator_bot.sqlite3`.
+- [ ] Back up `data\translator_bot.sqlite3` with the service stopped or a SQLite-consistent backup; never copy only the main file while WAL writes are active.
+- [ ] Keep .env, .env backups, SQLite/WAL/SHM and historical logs in a private location; verify only intended service/operator accounts can read them. Do not commit or upload them.
+- [ ] Verify a legacy-only database upgrades once; restart after unlinking/changing language/deleting a room and verify legacy rows cannot restore access. Existing modern databases, including empty room sets, are authoritative.
 - [ ] Preserve `data\qwen`, `data\fastmt`, `data\m2m100`, and `data\argos-packages` during upgrades.
 
 ## Discord
@@ -84,6 +86,7 @@
 - [ ] Manual run validated before registering startup.
 - [ ] `scripts\register-startup-task.ps1` run as Administrator if desired.
 - [ ] Scheduled task runs under Network Service and logs are writable.
+- [ ] Verify actual Windows ACLs (including inherited access) on .env, backups, data and logs; confirm unrelated local users cannot read them. Managed model processes must not inherit known app credentials or produce raw prompt/response logs.
 - [ ] Restart behavior tested.
 
 ## Guided setup and optional language access (M4)

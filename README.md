@@ -226,7 +226,7 @@ Not persisted:
 - conversation history used for translation context
 - cloud prompts/responses
 
-Application logging removes configured credentials, webhook URL tokens, raw exception messages and provider error bodies before queueing records. Diagnostic locations, error types and HTTP codes remain available. External model-runtime logs and historical log files are separate; restrict access to them, and never upload them without review. The bot cannot control provider-side processing. Read `CLOUD_PRIVACY_AND_TERMS.md` before enabling any cloud provider.
+Application logging removes configured credentials, webhook URL tokens, raw exception messages and provider error bodies before queueing records. Diagnostic locations, error types and HTTP codes remain available. Managed Qwen child stdout/stderr is discarded to avoid persisting prompts or outputs; known Discord/cloud credentials are excluded from its environment. Historical logs and externally managed runtimes remain separate; restrict access to them and never upload them without review. `.env` and generated `.env.*` backups are secret and ignored by Git; only `.env.example` is tracked. Keep backups and SQLite in a service-private location. The bot cannot control provider-side processing. Read `CLOUD_PRIVACY_AND_TERMS.md` before enabling any cloud provider.
 
 ## Permissions
 

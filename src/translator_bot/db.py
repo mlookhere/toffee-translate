@@ -139,6 +139,20 @@ class LocalStore:
         with self._connect() as conn:
             conn.executescript(
                 """
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    name TEXT PRIMARY KEY
+                );
+
+                -- A pre-existing bidirectional schema is authoritative even when
+                -- every room has since been deleted. Never replay legacy links.
+                INSERT OR IGNORE INTO schema_migrations(name)
+                    SELECT 'legacy_channel_mirrors'
+                    WHERE EXISTS (
+                        SELECT 1 FROM sqlite_master
+                        WHERE type='table' AND name='translation_rooms'
+                    );
+
                 CREATE TABLE IF NOT EXISTS developer_guild_controls (
                     guild_id INTEGER PRIMARY KEY,
                     status TEXT NOT NULL CHECK(status IN ('paused', 'banned')),
@@ -355,15 +369,19 @@ class LocalStore:
             if "queued_at" not in outbox_columns:
                 conn.execute("ALTER TABLE room_delivery_outbox ADD COLUMN queued_at REAL NOT NULL DEFAULT 0")
             conn.execute("UPDATE room_delivery_outbox SET queued_at=unixepoch() WHERE queued_at=0")
-            self._migrate_legacy_channel_mirrors(conn)
+            if not conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE name='legacy_channel_mirrors'"
+            ).fetchone():
+                self._migrate_legacy_channel_mirrors(conn)
+                conn.execute("INSERT INTO schema_migrations(name) VALUES('legacy_channel_mirrors')")
 
     def _migrate_legacy_channel_mirrors(self, conn: sqlite3.Connection) -> None:
         """Convert v1.2.x one-way mirrors into bidirectional translation rooms.
 
         The old source channel becomes the English primary channel. Each old
         destination becomes a room member using its configured target language.
-        The migration is idempotent and intentionally leaves the legacy tables
-        untouched so users can roll back if needed.
+        Initialization records completion in the same transaction as the schema
+        and imported links. Legacy tables remain untouched for rollback.
         """
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_mirrors'"
