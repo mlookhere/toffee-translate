@@ -299,23 +299,20 @@ class CTranslate2FastMT:
         if tokenizer is None or translator is None:
             raise FastMTUnavailable("FastMT is not loaded.")
 
-        outputs: dict[str, list[str]] = {target: [] for target, _ in targets}
+        active = [(target, code) for target, code in targets
+                  if code in tokenizer.lang_code_to_token]
+        outputs: dict[str, list[str]] = {target: [] for target, _ in active}
         for piece in chunk_text(text, self.chunk_chars):
+            if not active:
+                break
             tokenizer.src_lang = source
             ids = tokenizer.encode(piece)
             source_tokens = tokenizer.convert_ids_to_tokens(ids)
             if not source_tokens:
-                continue
+                return {}
 
-            sources = [source_tokens for _ in targets]
-            prefixes: list[list[str]] = []
-            for _, target_code in targets:
-                try:
-                    prefixes.append([tokenizer.lang_code_to_token[target_code]])
-                except KeyError as exc:
-                    raise FastMTUnavailable(
-                        f"M2M100 tokenizer has no target language token for {target_code}."
-                    ) from exc
+            sources = [source_tokens for _ in active]
+            prefixes = [[tokenizer.lang_code_to_token[code]] for _, code in active]
 
             # Greedy decoding is deliberate here. This is the instant visible pass;
             # Qwen semantic refinement can improve difficult/slang messages later.
@@ -327,11 +324,11 @@ class CTranslate2FastMT:
                 return_scores=False,
                 max_decoding_length=max_decoding_length,
             )
-            if len(translated) != len(targets):
+            if len(translated) != len(active):
                 raise FastMTError("FastMT returned an unexpected batch size.")
 
-            for ((target, _), prefix, item) in zip(targets, prefixes, translated):
-                hypothesis = list(item.hypotheses[0])
+            for ((target, _), prefix, item) in zip(active, prefixes, translated):
+                hypothesis = list(item.hypotheses[0]) if item.hypotheses else []
                 # CTranslate2's M2M100 example returns the forced target token as
                 # the first generated token, so exclude it before detokenization.
                 if hypothesis and hypothesis[0] == prefix[0]:
@@ -339,8 +336,11 @@ class CTranslate2FastMT:
                 token_ids = tokenizer.convert_tokens_to_ids(hypothesis)
                 rendered = tokenizer.decode(token_ids, skip_special_tokens=True).strip()
                 if not rendered:
-                    raise FastMTError(f"FastMT returned empty output for {target}.")
+                    # A failed chunk invalidates this destination, not the entire batch.
+                    outputs.pop(target)
+                    continue
                 outputs[target].append(rendered)
+            active = [(target, code) for target, code in active if target in outputs]
 
         return {target: "\n".join(parts).strip() for target, parts in outputs.items() if parts}
 

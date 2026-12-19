@@ -12,7 +12,7 @@ import shutil
 import time
 
 from .config import Settings
-from .benchmark import TARGETS, latency_summary, measure_trial
+from .benchmark import CHAT_CASES, TARGETS, case_targets, latency_summary, measure_trial
 from .languages import language_name, normalize_language
 from .translator import ArgosEngine, TranslationError
 
@@ -279,6 +279,41 @@ async def run(args: argparse.Namespace) -> int:
         finally:
             await engine.close()
 
+    if args.command == "quality-test":
+        try:
+            if settings.enable_fastmt:
+                await engine.fastmt.prepare()
+            if settings.enable_cloud_boost:
+                await engine.prepare_cloud()
+            if settings.enable_qwen_primary:
+                try:
+                    await engine.qwen.prepare()
+                except Exception as exc:
+                    print(f"Qwen warm-up unavailable: {type(exc).__name__}")
+            missing = 0
+            for case in CHAT_CASES:
+                # English plus the other primary room languages for bilingual review.
+                targets = tuple(code for code in ("en", "ko", "zh", "es") if code != case.source)
+                trial = await measure_trial(
+                    engine, case.text, targets, settings.first_visible_soft_deadline_seconds,
+                    source=case.source, context=case.context,
+                )
+                print(f"\n{case.name} ({case.source}): {case.text}")
+                if case.context:
+                    print("  Context:", " / ".join(case.context))
+                print("  Review meaning:", case.meaning)
+                for target in targets:
+                    print(f"  {target} fast: {trial.fast_outputs.get(target, '[missing]')}")
+                    print(f"  {target} quality: {trial.quality_outputs.get(target, '[not produced]')}")
+                missing += len(trial.missing_targets)
+            print(f"\nMissing targets: {missing}. Bilingual human review required; no automatic quality score.")
+            return int(bool(missing))
+        except Exception as exc:
+            print(f"ERROR: {type(exc).__name__}")
+            return 1
+        finally:
+            await engine.close()
+
     if args.command == "performance-test":
         failures = 0
         # Each fan-out starts with a fresh engine; cold means not pre-warmed,
@@ -306,10 +341,11 @@ async def run(args: argparse.Namespace) -> int:
                         print(f"Qwen warm-up unavailable: {type(exc).__name__}")
                 trials = []
                 for index in range(args.samples):
-                    sample = f"bro that was wild lol, we won round {index + 1} <@123456789012345678>"
+                    case = CHAT_CASES[index % len(CHAT_CASES)]
+                    sample = f"{case.text} [{index + 1}]"
                     trials.append(await measure_trial(
-                        engine, sample, targets, settings.first_visible_soft_deadline_seconds,
-                        context=("The team barely won.",),
+                        engine, sample, case_targets(case, count), settings.first_visible_soft_deadline_seconds,
+                        source=case.source, context=case.context,
                     ))
                 failures += sum(bool(trial.missing_targets) for trial in trials)
                 print(f"{count} targets | warmed attempts={len(trials)} complete={sum(not t.missing_targets for t in trials)}")
@@ -517,6 +553,7 @@ def main() -> None:
     sub.add_parser("pipeline-test", help="Benchmark the local FastMT + Qwen quality path")
     sub.add_parser("cloud-test", help="Verify configured Google/Gemini/DeepL API keys and latency")
     sub.add_parser("realtime-test", help="Benchmark the exact hedged cloud/local live-room pipeline")
+    sub.add_parser("quality-test", help="Print synthetic multilingual fast/refined results for bilingual review")
     perf = sub.add_parser("performance-test", help="Measure cold and warm 1/3/8-target provider latency and coverage")
     perf.add_argument("--samples", type=int, choices=range(1, 101), default=20, metavar="1-100")
     sub.add_parser("qwen", help="Download the Qwen3.5 GGUF semantic/slang quality model")

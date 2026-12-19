@@ -189,7 +189,7 @@ Inside Discord, service developers (application owner or `OWNER_IDS`) can run:
 
 These commands expose global engine/provider diagnostics and are not available to customer server administrators. `/stats` remains a per-server usage view for users with Manage Server.
 
-`realtime-test` checks the provider race and fails if a target remains untranslated. Run `scripts\\models.ps1 performance-test --samples 20` for cold observations and warm p50/p95, coverage and quality completion across 1/3/8 destinations. Synthetic unique prompts only; no Discord delivery timings or actual quality ratings. Cloud providers may incur charges. Stop the live bot first to avoid CPU contention.
+`realtime-test` checks the provider race and fails if a target remains untranslated. Run `scripts\\models.ps1 performance-test --samples 20` for cold observations and warm p50/p95, coverage and quality completion across 1/3/8 destinations. Warm samples cycle through synthetic English, Korean, Chinese, Spanish and mixed-language chat. Run `scripts\\models.ps1 quality-test` to print first-pass and refined translations alongside intended meaning for bilingual review. Neither command measures Discord delivery or automatically rates linguistic quality. Cloud providers may incur charges. Stop the live bot first to avoid CPU contention.
 
 ## Cold-start policy
 

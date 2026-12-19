@@ -49,6 +49,7 @@
 - [ ] `scripts\models.ps1 cloud-test` reports expected providers.
 - [ ] `scripts\models.ps1 realtime-test` completes without missing targets.
 - [ ] Run `scripts\models.ps1 performance-test --samples 20` with the live bot stopped; save cold observations, warm p50/p95 and target coverage for 1/3/8 targets. Record actual Discord delivery latency separately.
+- [ ] Run `scripts\models.ps1 quality-test` and have bilingual reviewers compare fast/refined results against the supplied meaning notes (slang, mixed languages, negation and token fidelity). Record failures and missing destinations, not just successes.
 - [ ] `FIRST_VISIBLE_SOFT_DEADLINE_SECONDS` is bounded (default 0.75).
 - [ ] `FIRST_VISIBLE_HARD_DEADLINE_SECONDS` is bounded (default 4.0).
 - [ ] Fast local hedge is warm at startup.

@@ -153,3 +153,42 @@ class RoutingReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.engine._wait_for_refinement_idle())
         self.engine.fastmt.busy = False
         self.assertTrue(await self.engine._wait_for_refinement_idle())
+
+
+class NativePartialBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.mt = CTranslate2FastMT(enabled=True, model_id="fake", model_dir=Path("fake"))
+        self.mt._tokenizer = SimpleNamespace(
+            lang_code_to_token={"ko": "__ko__", "es": "__es__"},
+            encode=lambda text: ["source"],
+            convert_ids_to_tokens=lambda tokens: tokens,
+            convert_tokens_to_ids=lambda tokens: tokens,
+            decode=lambda tokens, **kwargs: " ".join(tokens),
+        )
+
+    def test_empty_destination_does_not_discard_valid_sibling(self):
+        self.mt._translator = SimpleNamespace(translate_batch=lambda *args, **kwargs: [
+            SimpleNamespace(hypotheses=[["__ko__"]]),
+            SimpleNamespace(hypotheses=[["__es__", "hola"]]),
+        ])
+        self.assertEqual(self.mt._translate_many_sync("hello", "en", [("ko", "ko"), ("es", "es")]),
+                         {"es": "hola"})
+
+    def test_failed_later_chunk_discards_only_incomplete_destination(self):
+        self.mt.chunk_chars = 5
+        calls = []
+        def batch(sources, *, target_prefix, **kwargs):
+            calls.append(target_prefix)
+            return [SimpleNamespace(hypotheses=[[prefix[0], "ok"]] if prefix[0] != "__ko__"
+                                    or len(calls) == 1 else []) for prefix in target_prefix]
+        self.mt._translator = SimpleNamespace(translate_batch=batch)
+        result = self.mt._translate_many_sync("hello world again", "en", [("ko", "ko"), ("es", "es")])
+        self.assertEqual(result, {"es": "ok\nok\nok"})
+        self.assertEqual(calls[-1], [["__es__"]])
+
+    def test_missing_tokenizer_language_does_not_discard_supported_targets(self):
+        self.mt._translator = SimpleNamespace(translate_batch=lambda *args, **kwargs: [
+            SimpleNamespace(hypotheses=[["__es__", "hola"]]),
+        ])
+        self.assertEqual(self.mt._translate_many_sync("hello", "en", [("ko", "missing"), ("es", "es")]),
+                         {"es": "hola"})
