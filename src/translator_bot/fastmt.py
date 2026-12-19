@@ -168,6 +168,29 @@ class CTranslate2FastMT:
             shutil.rmtree(staging, ignore_errors=True)
             raise
 
+    @property
+    def busy(self) -> bool:
+        return self._translate_lock.locked() or self._load_lock.locked()
+
+    @staticmethod
+    async def _run_native(lock, timeout, function, *args):
+        """Keep native work serialized even after the caller times out or cancels."""
+        async with asyncio.timeout(timeout):
+            await lock.acquire()
+            try:
+                worker = asyncio.create_task(asyncio.to_thread(function, *args))
+            except BaseException:
+                lock.release()
+                raise
+
+            def finished(task):
+                lock.release()
+                if not task.cancelled():
+                    task.exception()  # Consume late failure after timeout/cancellation.
+
+            worker.add_done_callback(finished)
+            return await asyncio.shield(worker)
+
     async def prepare(self) -> None:
         if not self.enabled:
             raise FastMTUnavailable("FastMT is disabled.")
@@ -177,22 +200,22 @@ class CTranslate2FastMT:
             raise FastMTUnavailable(
                 f"FastMT model is not installed at {self.model_dir}. Run `scripts\\models.ps1 fastmt`."
             )
-        async with self._load_lock:
-            if self.loaded:
-                return
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(self._load_sync),
-                    timeout=self.load_timeout_seconds,
-                )
-            except TimeoutError as exc:
-                raise FastMTTimedOut(
-                    f"FastMT model loading exceeded {self.load_timeout_seconds}s."
-                ) from exc
-            except FastMTError:
-                raise
-            except Exception as exc:
-                raise FastMTUnavailable(f"Could not load FastMT: {exc}") from exc
+        try:
+            await self._run_native(
+                self._load_lock, self.load_timeout_seconds, self._load_if_needed,
+            )
+        except TimeoutError as exc:
+            raise FastMTTimedOut(
+                f"FastMT model loading exceeded {self.load_timeout_seconds}s."
+            ) from exc
+        except FastMTError:
+            raise
+        except Exception as exc:
+            raise FastMTUnavailable(f"Could not load FastMT ({type(exc).__name__}).") from exc
+
+    def _load_if_needed(self) -> None:
+        if not self.loaded:
+            self._load_sync()
 
     def _load_sync(self) -> None:
         try:
@@ -249,25 +272,19 @@ class CTranslate2FastMT:
                 "FastMT is still warming up; the live room path will use an immediate fallback instead of cold-loading."
             )
         started = time.perf_counter()
-        async with self._translate_lock:
-            try:
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self._translate_many_sync,
-                        text,
-                        src,
-                        [(target, code) for target, code in mapped if code is not None],
-                    ),
-                    timeout=self.timeout_seconds,
-                )
-            except TimeoutError as exc:
-                raise FastMTTimedOut(
-                    f"FastMT fan-out exceeded {self.timeout_seconds}s."
-                ) from exc
-            except FastMTError:
-                raise
-            except Exception as exc:
-                raise FastMTError(f"FastMT fan-out failed: {exc}") from exc
+        try:
+            result = await self._run_native(
+                self._translate_lock, self.timeout_seconds, self._translate_many_sync,
+                text, src, [(target, code) for target, code in mapped if code is not None],
+            )
+        except TimeoutError as exc:
+            raise FastMTTimedOut(
+                f"FastMT fan-out exceeded {self.timeout_seconds}s including queue wait."
+            ) from exc
+        except FastMTError:
+            raise
+        except Exception as exc:
+            raise FastMTError(f"FastMT fan-out failed ({type(exc).__name__}).") from exc
         self._last_latency_ms = (time.perf_counter() - started) * 1000.0
         return result
 
@@ -328,6 +345,6 @@ class CTranslate2FastMT:
         return {target: "\n".join(parts).strip() for target, parts in outputs.items() if parts}
 
     async def unload(self) -> None:
-        async with self._load_lock:
+        async with self._load_lock, self._translate_lock:
             self._translator = None
             self._tokenizer = None

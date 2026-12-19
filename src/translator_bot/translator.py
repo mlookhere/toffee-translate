@@ -836,16 +836,13 @@ class ArgosEngine:
         with CTranslate2 for all four CPU cores. The already-visible FastMT result
         remains valid when refinement is skipped.
         """
-        if self.refinement_idle_seconds <= 0:
-            return True
         started = time.monotonic()
         while True:
             quiet_for = time.monotonic() - self._last_fast_activity
-            if self._fast_inflight == 0 and quiet_for >= self.refinement_idle_seconds:
+            if self._fast_inflight == 0 and not self.fastmt.busy and quiet_for >= self.refinement_idle_seconds:
                 return True
             if (
-                self.refinement_max_wait_seconds > 0
-                and time.monotonic() - started >= self.refinement_max_wait_seconds
+                time.monotonic() - started >= self.refinement_max_wait_seconds
             ):
                 return False
             await asyncio.sleep(min(0.1, max(0.02, self.refinement_idle_seconds - quiet_for)))
@@ -895,6 +892,7 @@ class ArgosEngine:
     ) -> dict[str, TranslationResult]:
         self._last_fast_activity = time.monotonic()
         self._fast_inflight += 1
+        tasks: set[asyncio.Task] = set()
         try:
             if not job.targets:
                 return job.snapshot()
@@ -943,7 +941,7 @@ class ArgosEngine:
                 if delay > 0:
                     await asyncio.sleep(delay)
                 # A live message never cold-loads the model. Startup warm-up owns
-                # that work; cloud/placeholder paths cover the cold-start window.
+                # that work; cloud/installed fallback covers the cold-start window.
                 if not self.fastmt.enabled or not self.fastmt.loaded:
                     return "CTranslate2 FastMT INT8", {}
                 supported = [
@@ -964,7 +962,6 @@ class ArgosEngine:
                     log.debug("FastMT hedge unavailable: %s", exc)
                     return "CTranslate2 FastMT INT8", {}
 
-            tasks: set[asyncio.Task] = set()
             mode = self.fast_cloud_provider
             google_ok = (
                 self.cloud_enabled and self.cloud.google.configured
@@ -997,8 +994,8 @@ class ArgosEngine:
 
             # During a true cold startup without cloud, do not wait seconds for a
             # model load inside the gateway task. Installed Argos gets a small
-            # bounded opportunity; otherwise the listener publishes the original
-            # pending copy and warm-up makes subsequent messages instant.
+            # bounded opportunity; otherwise the listener defers unresolved copies
+            # until recovery can supply valid translations.
             if not tasks and unresolved:
                 async def installed_argos_batch():
                     mapping: dict[str, str] = {}
@@ -1045,7 +1042,7 @@ class ArgosEngine:
                     else:
                         engine_name, mapping = value
                     for target_code, translated in mapping.items():
-                        if target_code not in unresolved or not translated:
+                        if target_code not in unresolved or not translated or not translated.strip():
                             continue
                         restored = restore_discord_tokens_strict(translated, protected.replacements)
                         if restored is None:
@@ -1061,14 +1058,8 @@ class ArgosEngine:
                         self._fast_cache.set(cache_key(target_code), result)
                         unresolved.discard(target_code)
 
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-
-            # Never return a missing target. This is the final anti-failure layer:
-            # Discord can always create a linked copy even if every translator is
-            # offline, and later messages recover automatically as circuits close.
+            # Compatibility sentinel only. Room delivery rejects it and retries
+            # unresolved destinations; it must never be published as translated text.
             for target_code in unresolved:
                 job.results[target_code] = TranslationResult(
                     text,
@@ -1077,8 +1068,15 @@ class ArgosEngine:
                 )
             return job.snapshot()
         finally:
-            self._fast_inflight = max(0, self._fast_inflight - 1)
-            self._last_fast_activity = time.monotonic()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            try:
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                self._fast_inflight = max(0, self._fast_inflight - 1)
+                self._last_fast_activity = time.monotonic()
 
     async def refine_many(
         self,
@@ -1158,7 +1156,7 @@ class ArgosEngine:
                     continue
 
             for target_code, value in translated.items():
-                if target_code not in unresolved or not value:
+                if target_code not in unresolved or not value or not value.strip():
                     continue
                 restored = restore_discord_tokens_strict(value, protected.replacements)
                 if restored is None:
@@ -1170,7 +1168,7 @@ class ArgosEngine:
                 results[target_code] = TranslationResult(
                     text, restored, source_code, target_code, False, False, engine_name,
                 )
-            unresolved = [code for code in unresolved if code not in translated]
+            unresolved = [code for code in unresolved if code not in results]
 
         if not unresolved:
             return results
@@ -1199,7 +1197,11 @@ class ArgosEngine:
             return results
         self._perf.record("qwen_semantic", (time.perf_counter() - qwen_started) * 1000.0)
 
-        if semantic.strip() == protected.text.strip():
+        if (not semantic.strip() or semantic.strip() == protected.text.strip()
+                or restore_discord_tokens_strict(semantic, protected.replacements) is None):
+            return results
+        unresolved = [code for code in unresolved if self.fastmt.supports(source_code, code)]
+        if not unresolved or not await self._wait_for_refinement_idle():
             return results
 
         mt_started = time.perf_counter()
@@ -1212,6 +1214,8 @@ class ArgosEngine:
             return results
         self._perf.record("refine_fastmt", (time.perf_counter() - mt_started) * 1000.0)
         for target_code, translated in refined.items():
+            if target_code not in unresolved or not translated or not translated.strip():
+                continue
             restored = restore_discord_tokens_strict(translated, protected.replacements)
             if restored is None:
                 continue
