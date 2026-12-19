@@ -17,21 +17,25 @@ def known_guilds(bot) -> list[int]:
     return sorted({guild.id for guild in bot.guilds} | set(bot.guild_controls))
 
 
+async def _write_control(bot, guild_id: int, status: str, actor_id: int, reason: str = "") -> None:
+    """Persist the status before publishing it to the running bot; caller holds the guild lock."""
+    await asyncio.to_thread(
+        bot.store.local.set_developer_control_sync, guild_id, status, actor_id, reason
+    )
+    if status == "active":
+        bot.guild_controls.pop(guild_id, None)
+    else:
+        bot.guild_controls[guild_id] = status
+    log.info("Developer action %s on guild %s by %s", status, guild_id, actor_id)
+
+
 async def update_control(bot, guild_id: int, status: str, actor_id: int, reason: str = "",
                          *, expected_status: str | None = None) -> bool:
-    # Serialize service restrictions with guided setup and member role mutations.
     async with guild_setup_lock(guild_id):
         if expected_status is not None and bot.guild_controls.get(guild_id, "active") != expected_status:
             return False
-        await asyncio.to_thread(
-            bot.store.local.set_developer_control_sync, guild_id, status, actor_id, reason
-        )
-        if status == "active":
-            bot.guild_controls.pop(guild_id, None)
-        else:
-            bot.guild_controls[guild_id] = status
-    log.info("Developer action %s on guild %s by %s", status, guild_id, actor_id)
-    return True
+        await _write_control(bot, guild_id, status, actor_id, reason)
+        return True
 
 
 class ActionConfirm(discord.ui.View):
@@ -40,6 +44,8 @@ class ActionConfirm(discord.ui.View):
         self.panel = panel
         self.action = action
         self.guild_id = guild_id
+        self.expected_status = panel.bot.guild_controls.get(guild_id, "active")
+        self.finished = False
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.panel.owner_id or not await self.panel.bot.developer_authorized(interaction.user):
@@ -49,33 +55,53 @@ class ActionConfirm(discord.ui.View):
 
     @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.finished:
+            await interaction.response.send_message("This confirmation has already been handled.", ephemeral=True)
+            return
+        self.finished = True
         bot = self.panel.bot
-        guild = bot.get_guild(self.guild_id)
         await interaction.response.defer()
-        if self.action == "ban":
-            await update_control(bot, self.guild_id, "banned", interaction.user.id)
-        else:
-            await asyncio.to_thread(
-                bot.store.local.record_developer_action_sync,
-                self.guild_id, interaction.user.id, "leave",
-            )
-        await interaction.edit_original_response(
-            content=f"{self.action.title()} confirmed for server `{self.guild_id}`.",
-            embed=None, view=None,
-        )
-        if guild is not None:
-            try:
-                await guild.leave()
-            except discord.HTTPException:
-                log.exception("Could not leave guild %s", self.guild_id)
-                if self.action == "leave":
-                    await interaction.followup.send("Discord did not let the bot leave; check the bot logs.", ephemeral=True)
-        self.stop()
+        try:
+            async with guild_setup_lock(self.guild_id):
+                if not await bot.developer_authorized(interaction.user):
+                    result = "Developer access required."
+                elif bot.guild_controls.get(self.guild_id, "active") != self.expected_status:
+                    result = "Server status changed. Reopen /developer to review."
+                else:
+                    guild = bot.get_guild(self.guild_id)
+                    if self.action == "ban":
+                        await _write_control(bot, self.guild_id, "banned", interaction.user.id)
+                        result = f"Server `{self.guild_id}` banned."
+                    elif guild is None:
+                        result = "The bot is no longer installed in this server."
+                    else:
+                        await asyncio.to_thread(
+                            bot.store.local.record_developer_action_sync,
+                            self.guild_id, interaction.user.id, "leave",
+                        )
+                        result = f"Left server `{self.guild_id}`. Settings retained."
+                    if guild is not None:
+                        try:
+                            await guild.leave()
+                        except discord.HTTPException:
+                            log.exception("Could not leave guild %s", self.guild_id)
+                            result = ("Server banned; Discord did not let the bot leave. Service remains blocked."
+                                      if self.action == "ban" else "Discord did not let the bot leave. Settings retained.")
+        except Exception:
+            log.exception("Developer confirmation failed for guild %s", self.guild_id)
+            result = "The action could not finish. Reopen /developer to review the current status."
+        finally:
+            self.stop()
+        await interaction.edit_original_response(content=result, embed=None, view=None)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.edit_message(content="Cancelled. Run `/developer` to reopen the panel.", embed=None, view=None)
+        if self.finished:
+            await interaction.response.send_message("This confirmation has already been handled.", ephemeral=True)
+            return
+        self.finished = True
         self.stop()
+        await interaction.response.edit_message(content="Cancelled. Run `/developer` to reopen the panel.", embed=None, view=None)
 
 
 class ServerSelect(discord.ui.Select):
