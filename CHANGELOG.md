@@ -1,3 +1,12 @@
+# Unreleased — unified conversation and deployment candidate
+
+- Unified bidirectional language rooms, strict translated-only destinations and native webhook presentation.
+- Linked-message lifecycle, bounded recovery, guided setup and optional language-role access.
+- Developer administration, privacy-focused diagnostics and SQLite migration safeguards.
+- FastMT partial-batch recovery, optional provider fallback, bounded native concurrency, synthetic multilingual quality and latency benchmarks.
+- Commit-addressed source ZIP with SHA-256 verification, side-by-side upgrade runbook, verified SQLite snapshots, and Windows startup safeguards.
+- Not released: actual Windows VPS install/upgrade/rollback, Discord acceptance, bilingual evaluation and measured target-hardware performance remain required. No new model downgrade or Administrator permission.
+
 ## 1.8.1 — Native conversation presentation
 
 - Restored ordinary webhook message bodies and the original sender’s displayed name/avatar in linked channels; ordinary translations no longer appear inside an app-generated embed or include a separate Profile link.

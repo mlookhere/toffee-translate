@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $Root
 
-Write-Host "=== ToffeeTranslate v1.7 First Run ===" -ForegroundColor Cyan
+Write-Host "=== ToffeeTranslate First Run ===" -ForegroundColor Cyan
 Write-Host "This guided bootstrap installs Python dependencies, writes .env, prepares the local safety engines, and runs acceptance tests."
 Write-Host "Large model downloads/conversion can take time on the first run; live Discord traffic never performs these downloads."
 Write-Host ""
@@ -39,7 +39,7 @@ Write-Host ""
 Write-Host "Running the live-race benchmark..." -ForegroundColor Cyan
 & (Join-Path $Root "scripts\models.ps1") realtime-test
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "Realtime benchmark reported a problem. Review the output before production use."
+    throw "Realtime benchmark failed. Resolve the missing translations before starting the bot."
 }
 
 Write-Host ""

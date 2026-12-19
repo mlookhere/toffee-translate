@@ -1,9 +1,15 @@
-# Deployment checklist — ToffeeTranslate v1.7.0
+# Deployment checklist — ToffeeTranslate release candidate
+
+## Candidate verification
+
+- [ ] Build from the intended committed Git revision using `py -3.12 scripts/package_release.py` in a trusted checkout. Verify the ZIP against its SHA-256 sidecar with Get-FileHash. CI artifact upload is not yet configured.
+- [ ] Confirm the Windows regression job parses all PowerShell scripts and builds the source ZIP. This is not a full installer or scheduled-task execution test.
+- [ ] Extract to a separate private directory and follow [UPGRADE.md](UPGRADE.md). Never overlay an existing installation.
 
 ## Backups
 
 - [ ] Back up `.env`.
-- [ ] Back up `data\translator_bot.sqlite3` with the service stopped or a SQLite-consistent backup; never copy only the main file while WAL writes are active.
+- [ ] Stop all writers before cutover and create a verified standalone snapshot with `scripts/backup_state.py` using the actual database path; verify independent restoration into a new path. Never copy only the main file while WAL writes are active.
 - [ ] Keep .env, .env backups, SQLite/WAL/SHM and historical logs in a private location; verify only intended service/operator accounts can read them. Do not commit or upload them.
 - [ ] Verify a legacy-only database upgrades once; restart after unlinking/changing language/deleting a room and verify legacy rows cannot restore access. Existing modern databases, including empty room sets, are authoritative.
 - [ ] Preserve `data\qwen`, `data\fastmt`, `data\m2m100`, and `data\argos-packages` during upgrades.
