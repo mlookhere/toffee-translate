@@ -16,7 +16,6 @@ from ..languages import (
     normalize_language,
     supported_language,
 )
-from ..translator import TranslationError
 
 log = logging.getLogger(__name__)
 
@@ -785,6 +784,8 @@ class AdminCog(commands.Cog):
         if not await self._require_owner(interaction):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
+        from ..translator import TranslationError
+
         try:
             changed = await self.bot.engine.install_pair(source, target)
             await interaction.followup.send(

@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
-from translator_bot.cogs.admin import GuidedSetupView, _setup_destinations, _setup_preview
+from translator_bot.cogs.admin import AdminCog, GuidedSetupView, _setup_destinations, _setup_preview
 from translator_bot.db import TranslationRoom, TranslationRoomChannel
 
 
@@ -39,6 +39,13 @@ class GuidedSetupTests(unittest.IsolatedAsyncioTestCase):
     async def view(self):
         snapshot, _, _ = await self.preview()
         return GuidedSetupView(self.bot, self.interaction, 1, "en", [(2, "ko")], snapshot)
+
+    def test_setup_command_registers_with_real_sdk(self):
+        command = AdminCog.guided_setup
+        self.assertEqual(command.name, "setup")
+        self.assertTrue(command.guild_only)
+        self.assertTrue(command.default_permissions.manage_guild)
+        self.assertEqual(len(command.parameters), 8)
 
     def test_pairs_require_both_fields_and_distinct_channels(self):
         for pairs in ([(self.channels[2], None)], [(None, "ko")],
