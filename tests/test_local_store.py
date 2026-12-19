@@ -1,3 +1,4 @@
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -260,7 +261,7 @@ class LocalStoreTests(unittest.TestCase):
             store.initialize_sync()
             room = store.link_translation_channel_sync(1, 10, 20, "ko", 99)
             before = room_setup_snapshot(room, store.list_translation_room_channels_sync(room.room_id))
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute("UPDATE translation_room_channels SET enabled=0 WHERE channel_id=20")
             with self.assertRaisesRegex(ValueError, "changed after preview"):
                 store.link_translation_channels_sync(1, 10, [(30, "es")], 99, "en", expected_snapshot=before)
